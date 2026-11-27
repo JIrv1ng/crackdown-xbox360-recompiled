@@ -208,7 +208,7 @@ In an existing clone, run `git submodule update --init --recursive`.
 5. `.\tools\package-release.ps1` makes the release ZIP in `dist\`. It builds the same way, builds the update helper `trg-updater.exe` with MSYS2 CLANG64 (`pacman -S mingw-w64-clang-x86_64-toolchain`), refuses to package a runtime that does not match the patches, and publishes nothing.
 6. `.\tools\test.ps1` builds and runs the tests that need no game files.
 
-The Linux AppImage is built on Linux or WSL with `tools/package-linux.sh`, after the steps above have generated the C++, and `tools/build.sh` makes a plain Linux build without packaging. See [docs/linux.md](docs/linux.md) and [docs/build-workflow.md](docs/build-workflow.md).
+On Linux, `tools/codegen.sh` generates the C++ the same way (and `tools/codegen.sh tu6` for Title Update 6), `tools/build.sh` makes a plain Linux build, `tools/test.sh` runs the tests and `tools/package-linux.sh` builds the AppImage. See [docs/linux.md](docs/linux.md) and [docs/build-workflow.md](docs/build-workflow.md).
 
 ## Sponsoring
 

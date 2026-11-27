@@ -7,7 +7,7 @@ must not move virtual functions or data members of classes the generated game co
 `NNNN-name.patch` applies on both platforms, `NNNN-name.windows.patch` only on Windows and `NNNN-name.linux.patch` only on
 Linux. Numbers are unique and patches apply in name order; gaps are fine. 56 patches are common, 26 are Windows only and
 13 are Linux only, so 82 apply on Windows and 69 apply on Linux. Patches 0005, 0052 and 0095 change the code generator and
-are the reason `tools\codegen.ps1` builds its own `rexglue.exe`; the rest change the runtime and the GPU plugin.
+are the reason `tools\codegen.ps1` and `tools/codegen.sh` build their own `rexglue`; the rest change the runtime and the GPU plugin.
 
 | # | Platform | Purpose |
 |---|----------|---------|

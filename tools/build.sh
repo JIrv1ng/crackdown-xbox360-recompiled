@@ -6,7 +6,7 @@
 #   tools/build.sh                  linux-amd64-release
 #   tools/build.sh relwithdebinfo   linux-amd64-relwithdebinfo (or debug)
 #
-# Needs the extracted linux-amd64 SDK in tools/rexglue and generated/default (tools/codegen.ps1 on Windows). See
+# Needs generated/default from tools/codegen.sh (which also downloads the linux-amd64 SDK into tools/rexglue). See
 # docs/linux.md.
 set -euo pipefail
 
@@ -24,8 +24,8 @@ case "${1:-release}" in
 esac
 PRESET="linux-amd64-${1:-release}"
 [ "$(uname -s)" = Linux ] || fail "builds on Linux only"
-[ -d "$SDK/lib/cmake/rexglue" ] || fail "missing $SDK (extract rexglue-sdk-0.10.0-linux-amd64.zip into tools/rexglue)"
-bash "$ROOT/tools/check-guest-code.sh" "$ROOT" || fail "generated/default is not current (run tools/codegen.ps1 on Windows first)"
+[ -d "$SDK/lib/cmake/rexglue" ] || fail "missing $SDK (run tools/codegen.sh, which downloads it)"
+bash "$ROOT/tools/check-guest-code.sh" "$ROOT" || fail "generated/default is not current (run tools/codegen.sh first)"
 
 if [ "$CONFIG" != Debug ] && ! bash "$PATCHED" --check "$SDK" >/dev/null 2>&1; then
   echo "== Building the patched ReXGlue runtime and GPU plugin"

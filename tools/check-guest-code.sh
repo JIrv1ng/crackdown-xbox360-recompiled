@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Checks that generated/default was written by tools/codegen.ps1 from the files in this tree: the codegen record
+# Checks that generated/default was written by tools/codegen.sh or tools\codegen.ps1 from the files in this tree: the codegen record
 # generated/codegen-inputs.stamp must match the manifest, the XEX, the manifest's includes and the codegen patches.
-# With `tu6` it checks generated/tu6 from tools/codegen-tu6.ps1 instead: its record also names the update's patch.
-# Codegen itself only runs on Windows. Exit status: 0 current, 2 stale or unverifiable.
+# With `tu6` it checks generated/tu6 from `tools/codegen.sh tu6` or tools\codegen-tu6.ps1 instead: its record also
+# names the update's patch. Exit status: 0 current, 2 stale or unverifiable.
 #
 #   tools/check-guest-code.sh [ROOT [tu6]]
 set -euo pipefail
@@ -11,14 +11,14 @@ ROOT="$(cd "${1:-$(dirname "$0")/..}" && pwd)"
 BUILD="${2:-default}"
 case "$BUILD" in
   default) MANIFEST=crackdown_manifest.toml; STAMP="$ROOT/generated/codegen-inputs.stamp"; OUTPUT=generated/default
-    SCRIPT='tools\codegen.ps1' ;;
+    SCRIPT='tools/codegen.sh' ;;
   tu6) MANIFEST=crackdown_tu6_manifest.toml; STAMP="$ROOT/generated/codegen-inputs-tu6.stamp"; OUTPUT=generated/tu6
-    SCRIPT='tools\codegen-tu6.ps1' ;;
+    SCRIPT='tools/codegen.sh tu6' ;;
   *) echo "Unknown build: $BUILD" >&2; exit 2 ;;
 esac
 PATCH_DIR="$ROOT/patches/rexglue-sdk"
 
-stale() { echo "Guest code: stale ($*)" >&2; echo "Run $SCRIPT on Windows, then build again." >&2; exit 2; }
+stale() { echo "Guest code: stale ($*)" >&2; echo "Run $SCRIPT, then build again." >&2; exit 2; }
 sha_upper() { sha256sum "$1" | cut -d' ' -f1 | tr 'a-f' 'A-F'; }
 
 [ -f "$ROOT/$OUTPUT/sources.cmake" ] || stale "$OUTPUT is missing"

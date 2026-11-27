@@ -98,11 +98,13 @@ A build run outside an AppImage keeps `game`, `logs` and `user_data` next to the
 
 ## Building the AppImage
 
-Run on Linux or WSL, from a clone with the TRG launcher submodule, after `tools/codegen.ps1` has generated
-`generated/default` on Windows and with your own `game/assets/Default.xex` in place (it is only read to check that the
-generated code is current):
+Run on Linux or WSL, from a clone with the TRG launcher submodule, with your own `game/assets/Default.xex` in place, after
+`tools/codegen.sh` (or `tools\codegen.ps1` on Windows) has generated `generated/default`, and `tools/codegen.sh tu6`
+`generated/tu6`:
 
 ```sh
+tools/codegen.sh                  # generated/default from game/assets/Default.xex
+tools/codegen.sh tu6 --update-package <Title Update 6 package>   # generated/tu6
 tools/package-linux.sh            # incremental Release build, then package
 tools/package-linux.sh --clean    # clean Release build first
 ```
@@ -154,7 +156,7 @@ A build prints, and saves next to the runtime as `<runtime>.manifest`, what prod
 their licenses are listed in `THIRD-PARTY-LICENSES-LINUX.txt` inside the AppImage. The runtime is rebuilt only when the
 pins or the patch change.
 
-For a plain build without packaging, with the SDK extracted into `tools/rexglue/linux-amd64`, `tools/build.sh`
+For a plain build without packaging, after `tools/codegen.sh` (which also unpacks the SDK into `tools/rexglue/linux-amd64`), `tools/build.sh`
 (`release`, `relwithdebinfo` or `debug`) builds the patched ReXGlue libraries when they are missing or out of date and then
 the `linux-amd64-<config>` preset into `out/build/<preset>`. `tools/test.sh` builds and runs the tests that need no game
 files.

@@ -1,6 +1,6 @@
 # Compile wiring for the sources codegen wrote to generated/default and generated/tu6.
 # generated/<guest>/rexglue.cmake adds a codegen rule that reruns during cmake --build,
-# so it is not included. tools/codegen.ps1 is the only codegen entry point.
+# so it is not included. tools/codegen.ps1 (Windows) and tools/codegen.sh (Linux) are the only codegen entry points.
 # The guests themselves are wired in cmake/crackdown_guests.cmake.
 
 find_package(rexglue 0.10.0 REQUIRED CONFIG)

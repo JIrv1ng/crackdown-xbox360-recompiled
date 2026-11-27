@@ -15,7 +15,7 @@
 # The AppImage runtime (the part that mounts the AppImage before AppRun runs) is built from the pinned AppImage/type2-runtime
 # source with the project's patch (tools/build-appimage-runtime.sh): that needs root or sudo, network access the first time,
 # and is skipped while the pins and patches are unchanged.
-# Needs generated/default from tools/codegen.ps1 and generated/tu6 from tools/codegen-tu6.ps1 (both Windows) and the
+# Needs generated/default from tools/codegen.sh and generated/tu6 from `tools/codegen.sh tu6` and the
 # game's Default.xex at game/assets, which only the guest-code freshness check reads (tools/check-guest-code.sh); none
 # of them is packaged. The AppImage holds one executable, crackdown, which carries both recompiled guests.
 set -euo pipefail
@@ -85,9 +85,9 @@ echo "glibc $HOST_GLIBC"
 
 echo "== Inputs"
 [ -f "$ROOT/third_party/trg-launcher/CMakeLists.txt" ] || fail "run: git submodule update --init third_party/trg-launcher"
-bash "$ROOT/tools/check-guest-code.sh" "$ROOT" || fail "generated/default is not current (run tools/codegen.ps1 on Windows first)"
+bash "$ROOT/tools/check-guest-code.sh" "$ROOT" || fail "generated/default is not current (run tools/codegen.sh first)"
 bash "$ROOT/tools/check-guest-code.sh" "$ROOT" tu6 ||
-  fail "generated/tu6 is not current (run tools/codegen-tu6.ps1 on Windows first)"
+  fail "generated/tu6 is not current (run tools/codegen.sh tu6 first)"
 
 echo "== Source -> $WORK"
 mkdir -p "$WORK/third_party" "$WORK/tools"

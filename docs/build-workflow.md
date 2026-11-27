@@ -71,10 +71,14 @@ See `docs/rexglue-patches.md` for what each patch is for.
 
 ## Linux
 
-Codegen only runs on Windows. The Linux scripts use the `generated\default` it wrote, and
-`tools/check-guest-code.sh` stops them when `generated/codegen-inputs.stamp` no longer matches the manifest, the XEX,
-the includes and the codegen patches.
+`tools/codegen.sh` is the Linux counterpart of `tools\codegen.ps1`: it downloads and checks the pinned linux-amd64 SDK,
+checks `Default.xex`, builds the codegen tool from the codegen patches with
+`tools/build-patched-rexruntime.sh --codegen` into `out/rexglue-codegen/<identity>` when there are any, and writes
+`generated/default` and the same `generated/codegen-inputs.stamp` as Windows. `tools/codegen.sh tu6
+[--update-package FILE]` does the same for Title Update 6. `tools/check-guest-code.sh` stops the other scripts when the
+stamp no longer matches the manifest, the XEX, the includes and the codegen patches.
 
+    tools/codegen.sh [tu6 [--update-package FILE]]   # regenerate the guest code
     tools/build.sh [release|relwithdebinfo|debug]   # build into out/build/linux-amd64-<config>
     tools/test.sh                                    # tests that need no game files
     tools/package-linux.sh [--clean] [--out-dir DIR] # Release build and AppImage in dist/
