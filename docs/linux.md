@@ -154,6 +154,10 @@ A build prints, and saves next to the runtime as `<runtime>.manifest`, what prod
 their licenses are listed in `THIRD-PARTY-LICENSES-LINUX.txt` inside the AppImage. The runtime is rebuilt only when the
 pins or the patch change.
 
+`.devcontainer/` holds the same Ubuntu 20.04 environment as a container image, for any distribution with Docker or Podman
+(or as a VS Code dev container): `docker build -f .devcontainer/Dockerfile -t crackdown-linux-build .`, then run a script
+with `docker run --rm -v "$PWD:/work" -w /work crackdown-linux-build bash tools/<script>`.
+
 For a plain build without packaging, with the SDK extracted into `tools/rexglue/linux-amd64`, `tools/build.sh`
 (`release`, `relwithdebinfo` or `debug`) builds the patched ReXGlue libraries when they are missing or out of date and then
 the `linux-amd64-<config>` preset into `out/build/<preset>`. `tools/test.sh` builds and runs the tests that need no game
