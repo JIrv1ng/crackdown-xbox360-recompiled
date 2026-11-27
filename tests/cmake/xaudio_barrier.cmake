@@ -1,1 +1,2 @@
 crackdown_add_test(xaudio_barrier_tests SOURCES xaudio_barrier_tests.cpp)
+target_link_libraries(xaudio_barrier_tests PRIVATE Threads::Threads)
