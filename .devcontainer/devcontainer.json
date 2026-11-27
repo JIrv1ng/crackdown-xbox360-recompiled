@@ -1,0 +1,10 @@
+{
+  "name": "Crackdown Linux build (Ubuntu 20.04)",
+  "build": {
+    "dockerfile": "Dockerfile",
+    "context": ".."
+  },
+  "workspaceMount": "source=${localWorkspaceFolder},target=/work,type=bind",
+  "workspaceFolder": "/work",
+  "remoteUser": "dev"
+}

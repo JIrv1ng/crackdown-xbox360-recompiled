@@ -1,0 +1,3 @@
+# The dev image only needs the setup script; keep game files, SDKs and builds out of the build context.
+*
+!tools/setup-linux-build-env.sh
