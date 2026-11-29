@@ -5,6 +5,8 @@
 #   tools/package-linux.sh            incremental Release build, then package
 #   tools/package-linux.sh --clean    clean Release build first
 #   tools/package-linux.sh --out-dir DIR    write the AppImage and its .sha256 to DIR instead of dist (test builds)
+#   tools/package-linux.sh --base-only      package the base game only, as CrackdownRecompiled-v<version>-base-x86_64
+#                                           (local test builds without Title Update 6; generated/tu6 is ignored)
 #
 # Needs clang-20, clang++-20, lld-20, cmake 3.25+, ninja, rsync, git, wget or curl, unzip or python3, binutils and the
 # GCC 13+ C++ runtime. Release builds are made on Ubuntu 20.04 (tools/setup-linux-build-env.sh prepares one): the AppImage
@@ -17,7 +19,8 @@
 # and is skipped while the pins and patches are unchanged.
 # Needs generated/default from tools/codegen.ps1 and generated/tu6 from tools/codegen-tu6.ps1 (both Windows) and the
 # game's Default.xex at game/assets, which only the guest-code freshness check reads (tools/check-guest-code.sh); none
-# of them is packaged. The AppImage holds one executable, crackdown, which carries both recompiled guests.
+# of them is packaged. The AppImage holds one executable, crackdown, which carries both recompiled guests (only the
+# base game with --base-only).
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -34,10 +37,12 @@ APPIMAGETOOL_VERSION=1.9.1
 APPIMAGETOOL_SHA256=ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0
 
 CLEAN=0
+BASE_ONLY=0
 OUT_DIR="$ROOT/dist"
 while [ $# -gt 0 ]; do
   case "$1" in
     --clean) CLEAN=1 ;;
+    --base-only) BASE_ONLY=1 ;;
     --out-dir) [ $# -ge 2 ] || { echo "--out-dir needs a folder" >&2; exit 2; }; OUT_DIR="$(realpath -m "$2")"; shift ;;
     *) echo "Unknown option: $1" >&2; exit 2 ;;
   esac
@@ -61,6 +66,7 @@ APP_ID="$(sed -nE 's/^[[:space:]]*constexpr char kApplicationId\[\] = "([^"]+)";
   fail "src/platform.cpp must declare kApplicationId exactly once, as a dotted name on one line (found: '$APP_ID')"
 [ -f "$ROOT/packaging/linux/$APP_ID.desktop" ] || fail "packaging/linux/$APP_ID.desktop is missing: the desktop file is named after kApplicationId"
 NAME="CrackdownRecompiled-v$VERSION-x86_64"
+[ "$BASE_ONLY" = 0 ] || NAME="CrackdownRecompiled-v$VERSION-base-x86_64"
 echo "Crackdown Recompiled $VERSION - Linux AppImage (local only)"
 SOURCE="$(git -C "$ROOT" rev-parse --short HEAD 2>/dev/null || echo unknown)"
 if CHANGES="$(git -C "$ROOT" status --porcelain 2>/dev/null)"; then
@@ -86,8 +92,12 @@ echo "glibc $HOST_GLIBC"
 echo "== Inputs"
 [ -f "$ROOT/third_party/trg-launcher/CMakeLists.txt" ] || fail "run: git submodule update --init third_party/trg-launcher"
 bash "$ROOT/tools/check-guest-code.sh" "$ROOT" || fail "generated/default is not current (run tools/codegen.ps1 on Windows first)"
-bash "$ROOT/tools/check-guest-code.sh" "$ROOT" tu6 ||
-  fail "generated/tu6 is not current (run tools/codegen-tu6.ps1 on Windows first)"
+if [ "$BASE_ONLY" = 0 ]; then
+  bash "$ROOT/tools/check-guest-code.sh" "$ROOT" tu6 ||
+    fail "generated/tu6 is not current (run tools/codegen-tu6.ps1 on Windows first, or package with --base-only)"
+else
+  echo "Base game only: generated/tu6 is not packaged"
+fi
 
 echo "== Source -> $WORK"
 mkdir -p "$WORK/third_party" "$WORK/tools"
@@ -96,7 +106,10 @@ for f in CMakeLists.txt CMakePresets.json crackdown_manifest.toml LICENSE tools/
 done
 for d in assets cmake config src tests generated packaging patches third_party/trg-launcher tools/dump_image; do
   mkdir -p "$WORK/$d"
-  rsync -a --delete --exclude .git "$ROOT/$d/" "$WORK/$d/"
+  exclude=()
+  # CMake links the Title Update 6 guest whenever generated/tu6 exists; leaving it out builds the base game only.
+  [ "$BASE_ONLY" = 1 ] && [ "$d" = generated ] && exclude=(--exclude /tu6)
+  rsync -a --delete --exclude .git "${exclude[@]}" "$ROOT/$d/" "$WORK/$d/"
 done
 
 echo "== ReXGlue SDK $SDK_VERSION (linux-amd64)"
