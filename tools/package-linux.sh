@@ -199,7 +199,7 @@ while IFS= read -r -d '' item; do
   if [ -f "$item" ]; then
     case "$(head -c 4 "$item" | tr -d '\0')" in LIVE | PIRS | "CON " | XEX2) problem "Xbox 360 package or executable: $rel" ;; esac
     for path in "$ROOT" "$WORK" "$HOME"; do
-      grep -qaF "$path" "$item" && problem "local path in file: $rel ($path)"
+      grep -qaF "$path/" "$item" && problem "local path in file: $rel ($path)"
     done
     [ "$(head -c 2 "$item")" = MZ ] && problem "Windows binary: $rel"
   fi
