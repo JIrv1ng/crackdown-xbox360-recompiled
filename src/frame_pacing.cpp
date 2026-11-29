@@ -69,6 +69,10 @@ int64_t g_console_last_ns = 0;
 double g_logical_tick_fraction = 0.0;
 double g_frame_ms_fraction = 0.0;
 int g_logged_rate = -1;
+// A System Link game runs in lockstep: each peer advances +16 once per frame and only after both peers' input for
+// that tick has arrived, and both must simulate every tick with the same step. So while a network session exists the
+// title keeps its shipped fixed 1/30 s step, untouched: no catch-up ticks, no scaled steps, no variable-step mode.
+std::atomic<bool> g_networked{false};
 
 // 30 and 60 both present at the guest vblank (no host pacing), so a slow frame already shows up as a longer
 // measured interval here; resets the clock on a rate change so switching rates never carries over stale debt.
@@ -83,6 +87,9 @@ crackdown::FrameStep ConsolePacedStep(int rate, double interval) {
 
 // Set by the launcher before the title starts.
 int FrameRate() {
+  if (g_networked.load(std::memory_order_relaxed)) {
+    return crackdown::kOriginalFrameRate;
+  }
   return crackdown::NormalizeFrameRate(REXCVAR_GET(crackdown_frame_rate));
 }
 
@@ -151,6 +158,17 @@ void SelectVariableStep(uint8_t* base, int rate) {
   }
 }
 
+// The shipped timing: fixed step on, the 30 FPS frame limiter.
+void RestoreFixedStep(uint8_t* base) {
+  if (const uint32_t timing = LoadBE32(base, crackdown::Layout().timing_object)) {
+    *GuestByte(base, timing + kFixedStepOffset) = 1;
+  }
+  const uint32_t limiter = crackdown::LimiterFrameRateFor(crackdown::kOriginalFrameRate);
+  if (LoadBE32(base, crackdown::Layout().limiter_frame_rate) != limiter) {
+    StoreBE32(base, crackdown::Layout().limiter_frame_rate, limiter);
+  }
+}
+
 // crackdown_debug_frame_dips: delays the frame's start, so the pacing below measures it as a late frame exactly like
 // one the GPU could not finish in time.
 void DebugFrameDip() {
@@ -181,7 +199,12 @@ void DebugFrameDip() {
 void BeginFrame(int rate) {
   DebugFrameDip();
   const int64_t now = NowNs();
-  if (crackdown::HostPacedFrameRate(rate)) {
+  if (g_networked.load(std::memory_order_relaxed)) {
+    g_console_last_ns = now;
+    g_console_rate = 0;
+    g_logical_tick_fraction = 0.0;
+    g_step = crackdown::FixedFrameStep(crackdown::kOriginalFrameRate);
+  } else if (crackdown::HostPacedFrameRate(rate)) {
     const crackdown::FramePacer::Frame frame = g_pacer.Next(rate, now);
     WaitUntil(frame.release_ns);
     g_step = frame.step;
@@ -228,11 +251,21 @@ void LogFrameRate(int rate) {
 
 // One main-loop frame. It reads the fixed-step byte for the frame time, the frame limiter and the logical tick.
 void crackdown::hooks::FrameLoop(PPCContext& ctx, uint8_t* base, GuestFunction original) {
+  const bool networked = LoadBE32(base, crackdown::Layout().coop_session) != 0;
+  if (networked != g_networked.exchange(networked, std::memory_order_relaxed)) {
+    REXLOG_INFO("Frame rate: {}", networked ? "network game, shipped fixed 30 FPS step (lockstep)"
+                                            : "network game over, back to the selected rate");
+    if (networked) {
+      RestoreFixedStep(base);
+    }
+  }
   const int rate = FrameRate();
   LogFrameRate(rate);
   BeginFrame(rate);
   if (HighFrameRate(rate)) {
     SelectVariableStep(base, rate);
+  } else if (networked) {
+    RestoreFixedStep(base);
   }
   crackdown::UpdateButtonGlyphs(base);
   crackdown::NoteGuestFrame();
@@ -260,7 +293,7 @@ void crackdown::hooks::TimingUpdate(PPCContext& ctx, uint8_t* base, GuestFunctio
   const bool active = timing && !*GuestByte(base, timing + kSuspendedOffset);
   const uint32_t before = active ? LoadBE32(base, timing + kLogicalTickOffset) : 0;
   original(ctx, base);
-  if (active) {
+  if (active && !g_networked.load(std::memory_order_relaxed)) {
     SyncLogicalTick(base, timing, LoadBE32(base, timing + kLogicalTickOffset) - before);
   }
 }
