@@ -1,0 +1,1634 @@
+diff --git a/include/rex/system/xsocket.h b/include/rex/system/xsocket.h
+--- a/include/rex/system/xsocket.h
++++ b/include/rex/system/xsocket.h
+@@ -12,6 +12,7 @@
+ 
+ #include <cstring>
+ #include <queue>
++#include <vector>
+ 
+ #include <rex/math.h>
+ #include <rex/system/xobject.h>
+@@ -19,6 +20,25 @@
+ 
+ namespace rex::system {
+ 
++// System Link over real networks (LAN or VPN). The guest sees ordinary Xbox addresses; these helpers map them onto
++// the host: the advertised IPv4 address, guest ports below 1024 moved up by xnet_port_offset (Linux does not let an
++// unprivileged process bind them), broadcasts sent to every interface and to xnet_peers, and the thread's last socket
++// error as a WSA code.
++namespace xnet {
++uint32_t LocalAddress();          // host byte order
++bool BindToLocalAddress();
++uint16_t HostPort(uint16_t guest_port);
++uint16_t GuestPort(uint16_t host_port);
++bool IsLocalAddress(uint32_t ip);  // host byte order
++std::vector<uint32_t> BroadcastTargets();
++void FillLocalXnAddr(uint8_t* xnaddr);  // 36-byte guest XNADDR
++void FillXnAddr(uint8_t* xnaddr, uint32_t ip);
++void Random(uint8_t* out, size_t len);
++int LastError();
++void SetLastError(int wsa_error);
++void SetLastErrorFromHost();
++}  // namespace xnet
++
+ struct XSOCKADDR {
+   rex::be<uint16_t> address_family;
+   char sa_data[14];
+@@ -101,6 +121,11 @@
+ 
+   X_STATUS SetOption(uint32_t level, uint32_t optname, void* optval_ptr, uint32_t optlen);
+   X_STATUS IOControl(uint32_t cmd, uint8_t* arg_ptr);
++  X_STATUS GetOption(uint32_t level, uint32_t optname, uint8_t* optval_ptr, uint32_t* optlen);
++  // Guest-form (guest port, host-order address) local and peer names.
++  bool GetSockName(N_XSOCKADDR_IN* name);
++  bool GetPeerName(N_XSOCKADDR_IN* name);
++  bool SetNonBlocking(bool enable);
+ 
+   X_STATUS Connect(N_XSOCKADDR* name, int name_len);
+   X_STATUS Bind(N_XSOCKADDR_IN* name, int name_len);
+@@ -140,6 +165,7 @@
+   uint16_t bound_port_ = 0;
+ 
+   bool broadcast_socket_ = false;
++  uint16_t host_port_ = 0;  // native local port, for dropping our own broadcasts
+ 
+   std::unique_ptr<rex::thread::Event> event_;
+   std::mutex incoming_packet_mutex_;
+diff --git a/src/kernel/xam/apps/xgi_app.cpp b/src/kernel/xam/apps/xgi_app.cpp
+--- a/src/kernel/xam/apps/xgi_app.cpp
++++ b/src/kernel/xam/apps/xgi_app.cpp
+@@ -9,6 +9,7 @@
+  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
+  */
+ 
++#include <rex/system/xsocket.h>
+ #include <rex/kernel/xam/apps/xgi_app.h>
+ #include <rex/logging.h>
+ #include <rex/thread.h>
+@@ -113,6 +114,21 @@
+           "{:08X})",
+           session_ptr, flags, num_slots_public, num_slots_private, user_xuid, session_info_ptr,
+           nonce_ptr);
++      // XSESSION_INFO: XNKID sessionID (8), XNADDR hostAddress (36), XNKEY keyExchangeKey (16). The host fills it in
++      // for System Link (a fresh System Link key and this machine's address); a joining player passes the host's.
++      constexpr uint32_t kCreateHost = 0x00000001;
++      if ((flags & kCreateHost) && session_info_ptr) {
++        uint8_t* info = memory_->TranslateVirtual<uint8_t*>(session_info_ptr);
++        rex::system::xnet::Random(info, 8);
++        info[0] &= 0x1F;  // XNetXnKidIsSystemLink
++        rex::system::xnet::FillLocalXnAddr(info + 8);
++        rex::system::xnet::Random(info + 44, 16);
++      }
++      if (nonce_ptr) {
++        rex::system::xnet::Random(memory_->TranslateVirtual<uint8_t*>(nonce_ptr), 8);
++      }
++      REXKRNL_INFO("XSessionCreate: flags {:08X}, {} public + {} private slots, {}", flags, num_slots_public,
++                   num_slots_private, (flags & kCreateHost) ? "host" : "join");
+       return X_E_SUCCESS;
+     }
+     case 0x000B0011: {
+diff --git a/src/kernel/xam/apps/xlivebase_app.cpp b/src/kernel/xam/apps/xlivebase_app.cpp
+--- a/src/kernel/xam/apps/xlivebase_app.cpp
++++ b/src/kernel/xam/apps/xlivebase_app.cpp
+@@ -9,6 +9,8 @@
+  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
+  */
+ 
++#include <cstring>
++#include <rex/system/thread_state.h>
+ #include <rex/kernel/xam/apps/xlivebase_app.h>
+ #include <rex/logging.h>
+ #include <rex/thread.h>
+@@ -73,6 +75,16 @@
+       REXKRNL_DEBUG("XLiveBaseUnk58046({:08X}, {:08X}) unimplemented", buffer_ptr, buffer_length);
+       return X_E_SUCCESS;
+     }
++    case 0x00058009: {
++      // XContentGetMarketplaceCounts(user, categories, results_size, results): XOFFERING_CONTENTAVAILABLE_RESULT
++      // { dwNewOffers, dwTotalOffers } - no Marketplace, no offers.
++      assert_true(!buffer_length || buffer_length == 16);
++      uint32_t results_ptr = memory::load_and_swap<uint32_t>(buffer + 12);
++      if (results_ptr) {
++        std::memset(memory_->TranslateVirtual(results_ptr), 0, 8);
++      }
++      return X_E_SUCCESS;
++    }
+     case 0x00058037: {
+       REXKRNL_DEBUG("XPresenceInitialize({:08X}, {:08X})", buffer_ptr, buffer_length);
+       return X_E_SUCCESS;
+@@ -80,8 +92,8 @@
+   }
+   REXKRNL_ERROR(
+       "Unimplemented XLIVEBASE message app={:08X}, msg={:08X}, arg1={:08X}, "
+-      "arg2={:08X}",
+-      app_id(), message, buffer_ptr, buffer_length);
++      "arg2={:08X} lr={:08X}",
++      app_id(), message, buffer_ptr, buffer_length, uint32_t(rex::runtime::current_ppc_context()->lr));
+   return X_E_FAIL;
+ }
+ 
+diff --git a/src/kernel/xam/xam_misc.cpp b/src/kernel/xam/xam_misc.cpp
+--- a/src/kernel/xam/xam_misc.cpp
++++ b/src/kernel/xam/xam_misc.cpp
+@@ -243,7 +243,6 @@
+ REX_EXPORT_STUB(__imp__XNetLogonGetServiceNetworkID);
+ REX_EXPORT_STUB(__imp__XNetLogonGetState);
+ REX_EXPORT_STUB(__imp__XNetLogonGetTicketOpt);
+-REX_EXPORT_STUB(__imp__XNetLogonGetTitleID);
+ REX_EXPORT_STUB(__imp__XNetLogonGetTitleVersion);
+ REX_EXPORT_STUB(__imp__XNetLogonGetUserPrivileges);
+ REX_EXPORT_STUB(__imp__XNetLogonInitOverrideInfo);
+@@ -1033,3 +1032,9 @@
+ REX_EXPORT_STUB(__imp__lstrlenW);
+ REX_EXPORT_STUB(__imp__wsprintfA);
+ REX_EXPORT_STUB(__imp__wsprintfW);
++
++// The title ID Xbox Live sign-in was made for: this title.
++uint32_t XNetLogonGetTitleID_entry() {
++  return REX_KERNEL_STATE()->title_id();
++}
++REX_EXPORT(__imp__XNetLogonGetTitleID, XNetLogonGetTitleID_entry)
+diff --git a/src/kernel/xam/xam_net.cpp b/src/kernel/xam/xam_net.cpp
+--- a/src/kernel/xam/xam_net.cpp
++++ b/src/kernel/xam/xam_net.cpp
+@@ -12,7 +12,12 @@
+ // Disable warnings about unused parameters for kernel functions
+ #pragma GCC diagnostic ignored "-Wunused-parameter"
+ 
++#include <atomic>
++#include <chrono>
+ #include <cstring>
++#include <mutex>
++#include <thread>
++#include <vector>
+ 
+ #if REX_PLATFORM_MAC
+ #include <sys/select.h>
+@@ -41,6 +46,7 @@
+ #include <arpa/inet.h>
+ #include <netinet/in.h>
+ #include <netinet/ip.h>
++#include <poll.h>
+ #include <sys/socket.h>
+ #endif
+ 
+@@ -231,9 +237,7 @@
+ }
+ 
+ u32 NetDll_XNetRandom_entry(u32 caller, mapped_void buffer_ptr, u32 length) {
+-  // For now, constant values.
+-  // This makes replicating things easier.
+-  std::memset(buffer_ptr, 0xBB, length);
++  xnet::Random(buffer_ptr, length);
+ 
+   return 0;
+ }
+@@ -360,11 +364,13 @@
+     return ~0u;
+   }
+ 
+-  uint64_t timeout_wait = (uint64_t)timeout;
++  // Relative waits are negative, in 100 ns units.
++  uint64_t timeout_wait = static_cast<uint64_t>(-static_cast<int64_t>(timeout) * 10000);
+ 
+   X_STATUS result = 0;
+   do {
+-    result = xboxkrnl::xeNtWaitForMultipleObjectsEx(num_events, events, wait_all, 1, alertable,
++    // The kernel wait type is WaitAll (0) or WaitAny (1); fWaitAll is the opposite sense.
++    result = xboxkrnl::xeNtWaitForMultipleObjectsEx(num_events, events, wait_all ? 0 : 1, 1, alertable,
+                                                     timeout != uint32_t(-1) ? &timeout_wait : nullptr);
+   } while (result == X_STATUS_ALERTED);
+ 
+@@ -373,7 +379,7 @@
+     XThread::SetLastError(error);
+     return ~0u;
+   }
+-  return 0;
++  return result;  // WSA_WAIT_EVENT_0 + index, or WSA_WAIT_TIMEOUT (0x102)
+ }
+ 
+ u32 NetDll_WSACreateEvent_entry() {
+@@ -436,27 +442,11 @@
+ };
+ 
+ u32 NetDll_XNetGetTitleXnAddr_entry(u32 caller, ppc_ptr_t<XNADDR> addr_ptr) {
+-  // Just return a loopback address atm.
+-  addr_ptr->ina.s_addr = htonl(INADDR_LOOPBACK);
+-  addr_ptr->inaOnline.s_addr = 0;
+-  addr_ptr->wPortOnline = 0;
+-
+-  // TODO(gibbed): A proper mac address.
+-  // RakNet's 360 version appears to depend on abEnet to create "random" 64-bit
+-  // numbers. A zero value will cause RakPeer::Startup to fail. This causes
+-  // 58411436 to crash on startup.
+-  // The 360-specific code is scrubbed from the RakNet repo, but there's still
+-  // traces of what it's doing which match the game code.
+-  // https://github.com/facebookarchive/RakNet/blob/master/Source/RakPeer.cpp#L382
+-  // https://github.com/facebookarchive/RakNet/blob/master/Source/RakPeer.cpp#L4527
+-  // https://github.com/facebookarchive/RakNet/blob/master/Source/RakPeer.cpp#L4467
+-  // "Mac address is a poor solution because you can't have multiple connections
+-  // from the same system"
+-  std::memset(addr_ptr->abEnet, 0xCC, 6);
+-
+-  std::memset(addr_ptr->abOnline, 0, 20);
+-
+-  return XnAddrStatus::XNET_GET_XNADDR_STATIC;
++  // The real address of this machine (xnet_address), with a MAC derived from it: other System Link players
++  // reach us at ina, and RakNet-style code needs a non-zero abEnet.
++  xnet::FillLocalXnAddr(reinterpret_cast<uint8_t*>(static_cast<XNADDR*>(addr_ptr)));
++  return XnAddrStatus::XNET_GET_XNADDR_ETHERNET | XnAddrStatus::XNET_GET_XNADDR_STATIC |
++         XnAddrStatus::XNET_GET_XNADDR_GATEWAY | XnAddrStatus::XNET_GET_XNADDR_DNS;
+ }
+ 
+ u32 NetDll_XNetGetDebugXnAddr_entry(u32 caller, ppc_ptr_t<XNADDR> addr_ptr) {
+@@ -473,27 +463,97 @@
+ 
+ void NetDll_XNetInAddrToString_entry(u32 caller, u32 in_addr, mapped_string string_out,
+                                      u32 string_size) {
+-  rex::string::copy_truncating(string_out, "666.666.666.666", string_size);
++  uint32_t ip = in_addr;
++  std::string text = fmt::format("{}.{}.{}.{}", ip >> 24, (ip >> 16) & 0xFF, (ip >> 8) & 0xFF, ip & 0xFF);
++  rex::string::copy_truncating(string_out, text.c_str(), string_size);
+ }
+ 
+-// This converts a XNet address to an IN_ADDR. The IN_ADDR is used for
+-// subsequent socket calls (like a handle to a XNet address)
++// System Link has no XNet security layer here: an XNADDR's ina is the peer's real address, so it doubles as the
++// IN_ADDR the guest passes to its sockets.
+ u32 NetDll_XNetXnAddrToInAddr_entry(u32 caller, ppc_ptr_t<XNADDR> xn_addr, mapped_void xid,
+-                                    mapped_void in_addr) {
+-  return 1;
++                                    mapped_u32 in_addr) {
++  if (!xn_addr || !in_addr) {
++    return 10022;  // WSAEINVAL
++  }
++  uint32_t ip = ntohl(xn_addr->ina.s_addr);
++  if (!ip) {
++    return 10022;
++  }
++  *in_addr = ip;
++  return 0;
+ }
+ 
+-// Does the reverse of the above.
+-// FIXME: Arguments may not be correct.
+-u32 NetDll_XNetInAddrToXnAddr_entry(u32 caller, mapped_void in_addr, ppc_ptr_t<XNADDR> xn_addr,
++namespace {
++std::mutex g_key_mutex;
++uint8_t g_last_kid[8] = {};
++}  // namespace
++
++u32 NetDll_XNetInAddrToXnAddr_entry(u32 caller, u32 in_addr, ppc_ptr_t<XNADDR> xn_addr,
+                                     mapped_void xid) {
+-  return 1;
++  if (!xn_addr || !in_addr) {
++    return 10022;
++  }
++  uint32_t ip = in_addr;
++  xnet::FillXnAddr(reinterpret_cast<uint8_t*>(static_cast<XNADDR*>(xn_addr)), ip);
++  if (xid) {
++    std::lock_guard<std::mutex> lock(g_key_mutex);
++    std::memcpy(xid, g_last_kid, 8);
++  }
++  return 0;
++}
++
++// XNKIDs with the top three bits clear are System Link session keys (XNetXnKidIsSystemLink).
++u32 NetDll_XNetCreateKey_entry(u32 caller, mapped_void xnkid, mapped_void xnkey) {
++  if (xnkid) {
++    xnet::Random(xnkid, 8);
++    static_cast<uint8_t*>(xnkid)[0] &= 0x1F;
++  }
++  if (xnkey) {
++    xnet::Random(xnkey, 16);
++  }
++  return 0;
++}
++
++u32 NetDll_XNetRegisterKey_entry(u32 caller, mapped_void xnkid, mapped_void xnkey) {
++  if (xnkid) {
++    std::lock_guard<std::mutex> lock(g_key_mutex);
++    std::memcpy(g_last_kid, xnkid, 8);
++  }
++  return 0;
++}
++
++u32 NetDll_XNetUnregisterKey_entry(u32 caller, mapped_void xnkid) {
++  return 0;
++}
++
++u32 NetDll_XNetConnect_entry(u32 caller, u32 in_addr) {
++  return 0;
++}
++
++u32 NetDll_XNetGetConnectStatus_entry(u32 caller, u32 in_addr) {
++  return 2;  // XNET_CONNECT_STATUS_CONNECTED
++}
++
++u32 NetDll_XNetServerToInAddr_entry(u32 caller, u32 in_addr, u32 service_id, mapped_u32 out_addr) {
++  return 10022;  // no Xbox Live servers
++}
++
++namespace {
++uint16_t g_system_link_port = 1000;
++}  // namespace
++
++u32 NetDll_XNetGetSystemLinkPort_entry(u32 caller, mapped_u16 port_ptr) {
++  if (port_ptr) {
++    *port_ptr = g_system_link_port;
++  }
++  return 0;
+ }
+ 
+ // https://www.google.com/patents/WO2008112448A1?cl=en
+ // Reserves a port for use by system link
+ u32 NetDll_XNetSetSystemLinkPort_entry(u32 caller, u32 port) {
+-  return 1;
++  g_system_link_port = static_cast<uint16_t>(port);
++  return 0;
+ }
+ 
+ // https://github.com/ILOVEPIE/Cxbx-Reloaded/blob/master/src/CxbxKrnl/EmuXOnline.h#L39
+@@ -506,7 +566,8 @@
+ };
+ 
+ u32 NetDll_XNetGetEthernetLinkStatus_entry(u32 caller) {
+-  return 0;
++  return XEthernetStatus::XNET_ETHERNET_LINK_ACTIVE | XEthernetStatus::XNET_ETHERNET_LINK_100MBPS |
++         XEthernetStatus::XNET_ETHERNET_LINK_FULL_DUPLEX;
+ }
+ 
+ u32 NetDll_XNetDnsLookup_entry(u32 caller, mapped_string host, u32 event_handle, mapped_u32 pdns) {
+@@ -559,7 +620,43 @@
+ 
+ u32 NetDll_XNetQosListen_entry(u32 caller, mapped_void id, mapped_void data, u32 data_size, u32 r7,
+                                u32 flags) {
+-  return X_ERROR_FUNCTION_FAILED;
++  REXKRNL_DEBUG("XNetQosListen(flags {:X}, {} bytes)", uint32_t(flags), uint32_t(data_size));
++  return 0;
++}
++
++// Every target answers at once with a LAN-like link; there is no QoS probe protocol between hosts.
++u32 NetDll_XNetQosLookup_entry(u32 caller, u32 num_xnaddrs, u32 xnaddrs, u32 xnkids, u32 xnkeys,
++                               u32 num_ins, u32 ins, u32 service_ids, u32 probes, u32 bits_per_sec,
++                               u32 flags, u32 event_handle, mapped_u32 pqos) {
++  uint32_t count = num_xnaddrs + num_ins;
++  uint32_t size = 8 + std::max<uint32_t>(count, 1) * sizeof(XNQOSINFO);
++  REXKRNL_DEBUG("XNetQosLookup({} addresses, {} servers, flags {:X})", uint32_t(num_xnaddrs), uint32_t(num_ins),
++                uint32_t(flags));
++  if (!pqos) {
++    return 10022;
++  }
++  auto qos_guest = REX_KERNEL_MEMORY()->SystemHeapAlloc(size);
++  auto qos = REX_KERNEL_MEMORY()->TranslateVirtual<XNQOS*>(qos_guest);
++  std::memset(qos, 0, size);
++  qos->count = count;
++  qos->count_pending = 0;
++  for (uint32_t i = 0; i < count; ++i) {
++    XNQOSINFO& info = qos->info[i];
++    info.flags = 0x01 | 0x02;  // XNET_XNQOSINFO_COMPLETE | XNET_XNQOSINFO_TARGET_CONTACTED
++    info.probes_xmit = static_cast<uint16_t>(probes);
++    info.probes_recv = static_cast<uint16_t>(probes);
++    info.rtt_min_in_msecs = 2;
++    info.rtt_med_in_msecs = 3;
++    info.up_bits_per_sec = 100000000;
++    info.down_bits_per_sec = 100000000;
++  }
++  *pqos = qos_guest;
++  if (event_handle) {
++    if (auto ev = REX_KERNEL_OBJECTS()->LookupObject<XEvent>(event_handle)) {
++      ev->Set(0, false);
++    }
++  }
++  return 0;
+ }
+ 
+ u32 NetDll_inet_addr_entry(mapped_string addr_ptr) {
+@@ -587,8 +684,7 @@
+   if (XFAILED(result)) {
+     socket->Release();
+ 
+-    uint32_t error = xboxkrnl::xeRtlNtStatusToDosError(result);
+-    XThread::SetLastError(error);
++    XThread::SetLastError(xnet::LastError());
+     return -1;
+   }
+ 
+@@ -620,12 +716,7 @@
+ 
+   auto ret = socket->Shutdown(how);
+   if (ret == -1) {
+-#if REX_PLATFORM_WIN32
+-    uint32_t error_code = WSAGetLastError();
+-    XThread::SetLastError(error_code);
+-#else
+-    XThread::SetLastError(0x0);
+-#endif
++    XThread::SetLastError(xnet::LastError());
+   }
+   return ret;
+ }
+@@ -653,7 +744,7 @@
+ 
+   X_STATUS status = socket->IOControl(cmd, arg_ptr);
+   if (XFAILED(status)) {
+-    XThread::SetLastError(xboxkrnl::xeRtlNtStatusToDosError(status));
++    XThread::SetLastError(xnet::LastError());
+     return -1;
+   }
+ 
+@@ -672,7 +763,7 @@
+   N_XSOCKADDR_IN native_name(name);
+   X_STATUS status = socket->Bind(&native_name, namelen);
+   if (XFAILED(status)) {
+-    XThread::SetLastError(xboxkrnl::xeRtlNtStatusToDosError(status));
++    XThread::SetLastError(xnet::LastError());
+     return -1;
+   }
+ 
+@@ -690,7 +781,7 @@
+   N_XSOCKADDR native_name(name);
+   X_STATUS status = socket->Connect(&native_name, namelen);
+   if (XFAILED(status)) {
+-    XThread::SetLastError(xboxkrnl::xeRtlNtStatusToDosError(status));
++    XThread::SetLastError(xnet::LastError());
+     return -1;
+   }
+ 
+@@ -707,7 +798,7 @@
+ 
+   X_STATUS status = socket->Listen(backlog);
+   if (XFAILED(status)) {
+-    XThread::SetLastError(xboxkrnl::xeRtlNtStatusToDosError(status));
++    XThread::SetLastError(xnet::LastError());
+     return -1;
+   }
+ 
+@@ -739,6 +830,7 @@
+ 
+     return new_socket->handle();
+   } else {
++    XThread::SetLastError(xnet::LastError());
+     return -1;
+   }
+ }
+@@ -816,16 +908,22 @@
+     host_exceptfds.Load(exceptfds);
+     host_exceptfds.Store(&native_exceptfds);
+   }
++  int host_nfds = 0;
++  for (const host_set* set : {&host_readfds, &host_writefds, &host_exceptfds}) {
++    for (uint32_t i = 0; i < set->count; ++i) {
++      host_nfds = std::max(host_nfds, static_cast<int>(set->sockets[i]->native_handle()) + 1);
++    }
++  }
+   timeval* timeout_in = nullptr;
+   timeval timeout;
+   if (timeout_ptr) {
+-    timeout = {static_cast<int32_t>(timeout_ptr.as_array<int32_t>()[0]),
+-               static_cast<int32_t>(timeout_ptr.as_array<int32_t>()[1])};
++    timeout = {static_cast<int32_t>(rex::byte_swap(timeout_ptr.as_array<uint32_t>()[0])),
++               static_cast<int32_t>(rex::byte_swap(timeout_ptr.as_array<uint32_t>()[1]))};
+     chrono::Clock::ScaleGuestDurationTimeval(reinterpret_cast<int32_t*>(&timeout.tv_sec),
+                                              reinterpret_cast<int32_t*>(&timeout.tv_usec));
+     timeout_in = &timeout;
+   }
+-  int ret = select(nfds, readfds ? &native_readfds : nullptr, writefds ? &native_writefds : nullptr,
++  int ret = select(host_nfds, readfds ? &native_readfds : nullptr, writefds ? &native_writefds : nullptr,
+                    exceptfds ? &native_exceptfds : nullptr, timeout_in);
+   if (readfds) {
+     host_readfds.UpdateFrom(&native_readfds);
+@@ -841,6 +939,10 @@
+   }
+ 
+   // TODO(gibbed): modify ret to be what's actually copied to the guest fd_sets?
++  if (ret < 0) {
++    xnet::SetLastErrorFromHost();
++    XThread::SetLastError(xnet::LastError());
++  }
+   return ret;
+ }
+ 
+@@ -852,7 +954,9 @@
+     return -1;
+   }
+ 
+-  return socket->Recv(buf_ptr, buf_len, flags);
++  int ret = socket->Recv(buf_ptr, buf_len, flags);
++  if (ret < 0) XThread::SetLastError(xnet::LastError());
++  return ret;
+ }
+ 
+ u32 NetDll_recvfrom_entry(u32 caller, u32 socket_handle, mapped_void buf_ptr, u32 buf_len,
+@@ -872,7 +976,7 @@
+   int ret =
+       socket->RecvFrom(buf_ptr, buf_len, flags, &native_from, fromlen_ptr ? &native_fromlen : 0);
+ 
+-  if (from_ptr) {
++  if (from_ptr && ret >= 0) {
+     from_ptr->sin_family = native_from.sin_family;
+     from_ptr->sin_port = native_from.sin_port;
+     from_ptr->sin_addr = native_from.sin_addr;
+@@ -884,12 +988,7 @@
+ 
+   if (ret == -1) {
+ // TODO: Better way of getting the error code
+-#if REX_PLATFORM_WIN32
+-    uint32_t error_code = WSAGetLastError();
+-    XThread::SetLastError(error_code);
+-#else
+-    XThread::SetLastError(0x0);
+-#endif
++    XThread::SetLastError(xnet::LastError());
+   }
+ 
+   return ret;
+@@ -903,7 +1002,9 @@
+     return -1;
+   }
+ 
+-  return socket->Send(buf_ptr, buf_len, flags);
++  int ret = socket->Send(buf_ptr, buf_len, flags);
++  if (ret < 0) XThread::SetLastError(xnet::LastError());
++  return ret;
+ }
+ 
+ u32 NetDll_sendto_entry(u32 caller, u32 socket_handle, mapped_void buf_ptr, u32 buf_len, u32 flags,
+@@ -915,8 +1016,174 @@
+     return -1;
+   }
+ 
++  if (!to_ptr) {
++    int ret = socket->Send(buf_ptr, buf_len, flags);
++    if (ret < 0) XThread::SetLastError(xnet::LastError());
++    return ret;
++  }
+   N_XSOCKADDR_IN native_to(to_ptr);
+-  return socket->SendTo(buf_ptr, buf_len, flags, &native_to, to_len);
++  int ret = socket->SendTo(buf_ptr, buf_len, flags, &native_to, to_len);
++  if (ret < 0) XThread::SetLastError(xnet::LastError());
++  return ret;
++}
++
++u32 NetDll_getsockname_entry(u32 caller, u32 socket_handle, ppc_ptr_t<XSOCKADDR_IN> name,
++                             mapped_u32 namelen) {
++  auto socket = REX_KERNEL_OBJECTS()->LookupObject<XSocket>(socket_handle);
++  if (!socket) {
++    XThread::SetLastError(0x2736);
++    return -1;
++  }
++  N_XSOCKADDR_IN native;
++  if (!name || !socket->GetSockName(&native)) {
++    XThread::SetLastError(name ? xnet::LastError() : 10014);
++    return -1;
++  }
++  name->sin_family = native.sin_family;
++  name->sin_port = native.sin_port;
++  name->sin_addr = native.sin_addr;
++  std::memset(name->x_sin_zero, 0, sizeof(name->x_sin_zero));
++  if (namelen) *namelen = sizeof(XSOCKADDR_IN);
++  return 0;
++}
++
++u32 NetDll_getpeername_entry(u32 caller, u32 socket_handle, ppc_ptr_t<XSOCKADDR_IN> name,
++                             mapped_u32 namelen) {
++  auto socket = REX_KERNEL_OBJECTS()->LookupObject<XSocket>(socket_handle);
++  if (!socket) {
++    XThread::SetLastError(0x2736);
++    return -1;
++  }
++  N_XSOCKADDR_IN native;
++  if (!name || !socket->GetPeerName(&native)) {
++    XThread::SetLastError(name ? xnet::LastError() : 10014);
++    return -1;
++  }
++  name->sin_family = native.sin_family;
++  name->sin_port = native.sin_port;
++  name->sin_addr = native.sin_addr;
++  std::memset(name->x_sin_zero, 0, sizeof(name->x_sin_zero));
++  if (namelen) *namelen = sizeof(XSOCKADDR_IN);
++  return 0;
++}
++
++u32 NetDll_getsockopt_entry(u32 caller, u32 socket_handle, u32 level, u32 optname, mapped_void optval,
++                            mapped_u32 optlen) {
++  auto socket = REX_KERNEL_OBJECTS()->LookupObject<XSocket>(socket_handle);
++  if (!socket) {
++    XThread::SetLastError(0x2736);
++    return -1;
++  }
++  uint32_t len = optlen ? optlen.value() : 0;
++  if (XFAILED(socket->GetOption(level, optname, optval, &len))) {
++    XThread::SetLastError(xnet::LastError());
++    return -1;
++  }
++  if (optlen) *optlen = len;
++  return 0;
++}
++
++// WSAEventSelect: a host thread polls the selected sockets and signals their events (level-triggered for
++// FD_READ/FD_ACCEPT/FD_CLOSE; FD_WRITE and FD_CONNECT are signalled once, as datagram sockets are always writable).
++namespace {
++struct EventSelection {
++  object_ref<XSocket> socket;
++  object_ref<XEvent> event;
++  uint32_t mask;
++};
++std::mutex g_selection_mutex;
++std::vector<EventSelection> g_selections;
++std::once_flag g_selection_thread_once;
++
++void EventSelectThread() {
++  for (;;) {
++    std::vector<EventSelection> current;
++    {
++      std::lock_guard<std::mutex> lock(g_selection_mutex);
++      g_selections.erase(std::remove_if(g_selections.begin(), g_selections.end(),
++                                        [](const EventSelection& e) {
++                                          return e.socket->native_handle() == uint64_t(-1);
++                                        }),
++                         g_selections.end());
++      current = g_selections;
++    }
++    if (current.empty()) {
++      std::this_thread::sleep_for(std::chrono::milliseconds(10));
++      continue;
++    }
++    std::vector<pollfd> fds(current.size());
++    for (size_t i = 0; i < current.size(); ++i) {
++      fds[i].fd = static_cast<decltype(fds[i].fd)>(current[i].socket->native_handle());
++      fds[i].events = POLLIN;
++      fds[i].revents = 0;
++    }
++#if REX_PLATFORM_WIN32
++    int ready = WSAPoll(fds.data(), static_cast<ULONG>(fds.size()), 5);
++#else
++    int ready = poll(fds.data(), fds.size(), 5);
++#endif
++    if (ready <= 0) {
++      continue;
++    }
++    for (size_t i = 0; i < current.size(); ++i) {
++      if ((fds[i].revents & (POLLIN | POLLHUP | POLLERR)) && (current[i].mask & (0x01 | 0x08 | 0x20))) {
++        current[i].event->Set(0, false);
++      }
++    }
++    // Give the guest time to drain the socket before signalling again.
++    std::this_thread::sleep_for(std::chrono::milliseconds(1));
++  }
++}
++}  // namespace
++
++u32 NetDll_WSAEventSelect_entry(u32 a, u32 b, u32 c, u32 d) {
++  // NetDll_ exports usually take the XNCALLER first; accept both layouts.
++  bool has_caller = a <= 4;
++  uint32_t socket_handle = has_caller ? b : a;
++  uint32_t event_handle = has_caller ? c : b;
++  uint32_t mask = has_caller ? d : c;
++  auto socket = REX_KERNEL_OBJECTS()->LookupObject<XSocket>(socket_handle);
++  if (!socket) {
++    XThread::SetLastError(0x2736);
++    return -1;
++  }
++  {
++    std::lock_guard<std::mutex> lock(g_selection_mutex);
++    g_selections.erase(std::remove_if(g_selections.begin(), g_selections.end(),
++                                      [&](const EventSelection& e) { return e.socket.get() == socket.get(); }),
++                       g_selections.end());
++  }
++  if (!event_handle || !mask) {
++    return 0;
++  }
++  auto event = REX_KERNEL_OBJECTS()->LookupObject<XEvent>(event_handle);
++  if (!event) {
++    XThread::SetLastError(6);  // WSA_INVALID_HANDLE
++    return -1;
++  }
++  socket->SetNonBlocking(true);
++  // Registering clears the socket's recorded network events. Titles re-register before every wait instead of
++  // calling WSAEnumNetworkEvents, so the event is reset here and set again only if the socket is still ready;
++  // otherwise one drained socket would keep winning WaitAny and starve the others.
++  event->Reset();
++  bool ready = (mask & (0x02 | 0x10)) != 0;  // FD_WRITE | FD_CONNECT: datagram sockets are always writable
++  if (!ready && (mask & (0x01 | 0x08 | 0x20))) {
++    pollfd fd{static_cast<decltype(fd.fd)>(socket->native_handle()), POLLIN, 0};
++#if REX_PLATFORM_WIN32
++    ready = WSAPoll(&fd, 1, 0) > 0 && (fd.revents & (POLLIN | POLLHUP | POLLERR));
++#else
++    ready = poll(&fd, 1, 0) > 0 && (fd.revents & (POLLIN | POLLHUP | POLLERR));
++#endif
++  }
++  if (ready) {
++    event->Set(0, false);
++  }
++  {
++    std::lock_guard<std::mutex> lock(g_selection_mutex);
++    g_selections.push_back({socket, event, mask});
++  }
++  std::call_once(g_selection_thread_once, [] { std::thread(EventSelectThread).detach(); });
++  return 0;
+ }
+ 
+ u32 NetDll___WSAFDIsSet_entry(u32 socket_handle, ppc_ptr_t<x_fd_set> fd_set) {
+@@ -984,6 +1251,18 @@
+ REX_EXPORT(__imp__NetDll_send, rex::kernel::xam::NetDll_send_entry)
+ REX_EXPORT(__imp__NetDll_sendto, rex::kernel::xam::NetDll_sendto_entry)
+ REX_EXPORT(__imp__NetDll___WSAFDIsSet, rex::kernel::xam::NetDll___WSAFDIsSet_entry)
++REX_EXPORT(__imp__NetDll_XNetCreateKey, rex::kernel::xam::NetDll_XNetCreateKey_entry)
++REX_EXPORT(__imp__NetDll_XNetRegisterKey, rex::kernel::xam::NetDll_XNetRegisterKey_entry)
++REX_EXPORT(__imp__NetDll_XNetUnregisterKey, rex::kernel::xam::NetDll_XNetUnregisterKey_entry)
++REX_EXPORT(__imp__NetDll_XNetConnect, rex::kernel::xam::NetDll_XNetConnect_entry)
++REX_EXPORT(__imp__NetDll_XNetGetConnectStatus, rex::kernel::xam::NetDll_XNetGetConnectStatus_entry)
++REX_EXPORT(__imp__NetDll_XNetServerToInAddr, rex::kernel::xam::NetDll_XNetServerToInAddr_entry)
++REX_EXPORT(__imp__NetDll_XNetGetSystemLinkPort, rex::kernel::xam::NetDll_XNetGetSystemLinkPort_entry)
++REX_EXPORT(__imp__NetDll_XNetQosLookup, rex::kernel::xam::NetDll_XNetQosLookup_entry)
++REX_EXPORT(__imp__NetDll_getsockname, rex::kernel::xam::NetDll_getsockname_entry)
++REX_EXPORT(__imp__NetDll_getpeername, rex::kernel::xam::NetDll_getpeername_entry)
++REX_EXPORT(__imp__NetDll_getsockopt, rex::kernel::xam::NetDll_getsockopt_entry)
++REX_EXPORT(__imp__NetDll_WSAEventSelect, rex::kernel::xam::NetDll_WSAEventSelect_entry)
+ REX_EXPORT(__imp__NetDll_WSASetLastError, rex::kernel::xam::NetDll_WSASetLastError_entry)
+ 
+ REX_EXPORT_STUB(__imp__NetDll_UpnpActionCalculateWorkBufferSize);
+@@ -1001,7 +1280,6 @@
+ REX_EXPORT_STUB(__imp__NetDll_UpnpSearchGetDevices);
+ REX_EXPORT_STUB(__imp__NetDll_UpnpStartup);
+ REX_EXPORT_STUB(__imp__NetDll_WSACancelOverlappedIO);
+-REX_EXPORT_STUB(__imp__NetDll_WSAEventSelect);
+ REX_EXPORT_STUB(__imp__NetDll_WSAGetOverlappedResult);
+ REX_EXPORT_STUB(__imp__NetDll_WSARecv);
+ REX_EXPORT_STUB(__imp__NetDll_WSASend);
+@@ -1030,25 +1308,17 @@
+ REX_EXPORT_STUB(__imp__NetDll_XHttpShutdown);
+ REX_EXPORT_STUB(__imp__NetDll_XHttpStartup);
+ REX_EXPORT_STUB(__imp__NetDll_XHttpWriteData);
+-REX_EXPORT_STUB(__imp__NetDll_XNetConnect);
+-REX_EXPORT_STUB(__imp__NetDll_XNetCreateKey);
+ REX_EXPORT_STUB(__imp__NetDll_XNetDnsReverseLookup);
+ REX_EXPORT_STUB(__imp__NetDll_XNetDnsReverseRelease);
+ REX_EXPORT_STUB(__imp__NetDll_XNetGetBroadcastVersionStatus);
+-REX_EXPORT_STUB(__imp__NetDll_XNetGetConnectStatus);
+-REX_EXPORT_STUB(__imp__NetDll_XNetGetSystemLinkPort);
+ REX_EXPORT_STUB(__imp__NetDll_XNetGetXnAddrPlatform);
+ REX_EXPORT_STUB(__imp__NetDll_XNetInAddrToServer);
+ REX_EXPORT_STUB(__imp__NetDll_XNetQosGetListenStats);
+-REX_EXPORT_STUB(__imp__NetDll_XNetQosLookup);
+-REX_EXPORT_STUB(__imp__NetDll_XNetRegisterKey);
+ REX_EXPORT_STUB(__imp__NetDll_XNetReplaceKey);
+-REX_EXPORT_STUB(__imp__NetDll_XNetServerToInAddr);
+ REX_EXPORT_STUB(__imp__NetDll_XNetSetOpt);
+ REX_EXPORT_STUB(__imp__NetDll_XNetStartupEx);
+ REX_EXPORT_STUB(__imp__NetDll_XNetTsAddrToInAddr);
+ REX_EXPORT_STUB(__imp__NetDll_XNetUnregisterInAddr);
+-REX_EXPORT_STUB(__imp__NetDll_XNetUnregisterKey);
+ REX_EXPORT_STUB(__imp__NetDll_XmlDownloadContinue);
+ REX_EXPORT_STUB(__imp__NetDll_XmlDownloadGetParseTime);
+ REX_EXPORT_STUB(__imp__NetDll_XmlDownloadGetReceivedDataSize);
+@@ -1097,6 +1367,3 @@
+ REX_EXPORT_STUB(__imp__NetDll_XnpToolSetCallbacks);
+ REX_EXPORT_STUB(__imp__NetDll_XnpUnregisterKeyForCallerType);
+ REX_EXPORT_STUB(__imp__NetDll_XnpUpdateConfigParams);
+-REX_EXPORT_STUB(__imp__NetDll_getpeername);
+-REX_EXPORT_STUB(__imp__NetDll_getsockname);
+-REX_EXPORT_STUB(__imp__NetDll_getsockopt);
+diff --git a/src/kernel/xam/xam_notify.cpp b/src/kernel/xam/xam_notify.cpp
+--- a/src/kernel/xam/xam_notify.cpp
++++ b/src/kernel/xam/xam_notify.cpp
+@@ -32,6 +32,9 @@
+ 
+   auto listener = object_ref<XNotifyListener>(new XNotifyListener(REX_KERNEL_STATE()));
+   listener->Initialize(mask, max_version);
++  // The network cable is connected: titles keep their own link flag from this notification and refuse System Link
++  // until it arrives. The listener drops it unless its mask includes the Live area.
++  listener->EnqueueNotification(0x02000003, 1);  // XN_LIVE_LINK_STATE_CHANGED
+ 
+   // Handle ref is incremented, so return that.
+   uint32_t handle = listener->handle();
+diff --git a/src/kernel/xam/xam_user.cpp b/src/kernel/xam/xam_user.cpp
+--- a/src/kernel/xam/xam_user.cpp
++++ b/src/kernel/xam/xam_user.cpp
+@@ -386,8 +386,8 @@
+     }
+   }
+ 
+-  // If we deny everything, games should hopefully not try to do stuff.
+-  *out_value = 0;
++  // Allow everything: System Link needs XPRIVILEGE_MULTIPLAYER_SESSIONS, and there is no parental control here.
++  *out_value = 1;
+   return X_ERROR_SUCCESS;
+ }
+ 
+diff --git a/src/system/xsocket.cpp b/src/system/xsocket.cpp
+--- a/src/system/xsocket.cpp
++++ b/src/system/xsocket.cpp
+@@ -9,7 +9,13 @@
+  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
+  */
+ 
++#include <algorithm>
++#include <cerrno>
+ #include <cstring>
++#include <mutex>
++#include <random>
++#include <string>
++#include <vector>
+ 
+ #include <rex/kernel/xam/module.h>
+ #include <rex/platform.h>
+@@ -17,6 +23,8 @@
+ #include <rex/system/xsocket.h>
+ // #include <rex/system/xnet.h>
+ 
++#include <rex/cvar.h>
++#include <rex/logging.h>
+ #include <rex/net/socket.h>
+ 
+ // Standard socket types used by Xbox API emulation
+@@ -28,11 +36,289 @@
+ #include <arpa/inet.h>
+ #include <netinet/in.h>
+ #include <netinet/ip.h>
++#include <fcntl.h>
++#include <ifaddrs.h>
++#include <net/if.h>
++#include <netinet/tcp.h>
++#include <sys/ioctl.h>
+ #include <sys/socket.h>
++#include <sys/time.h>
++#include <unistd.h>
+ #endif
+ 
++REXCVAR_DEFINE_BOOL(xnet_log_packets, false, "Net", "Log every game socket call and packet (diagnostics)");
++REXCVAR_DEFINE_STRING(xnet_address, "", "Net",
++                      "IPv4 address this machine gives other System Link players (empty: the address of the default "
++                      "route). Set it to the VPN address (ZeroTier, Tailscale) when playing over a VPN");
++REXCVAR_DEFINE_BOOL(xnet_bind_to_address, false, "Net",
++                    "Bind game sockets to xnet_address instead of every interface (to run two copies on one PC, "
++                    "e.g. 127.0.0.2 and 127.0.0.3 with xnet_peers)");
++REXCVAR_DEFINE_INT32(xnet_port_offset, 10000, "Net",
++                     "Added to guest ports 1-1023 on the host (the System Link port 1000 becomes 11000). Must match on "
++                     "every machine in the session");
++REXCVAR_DEFINE_STRING(xnet_peers, "", "Net",
++                      "Comma-separated IPv4 addresses that also receive System Link broadcasts, for networks that do "
++                      "not carry broadcasts (Tailscale, routed VPNs)");
++
+ namespace rex::system {
+ 
++namespace xnet {
++namespace {
++
++thread_local int g_last_error = 0;
++
++uint32_t ParseIPv4(const std::string& text) {
++  in_addr addr{};
++  if (inet_pton(AF_INET, text.c_str(), &addr) != 1) {
++    return 0;
++  }
++  return ntohl(addr.s_addr);
++}
++
++uint32_t DefaultRouteAddress() {
++  // A connected UDP socket picks the source address the routing table would use; nothing is sent.
++  auto s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
++  if (s == decltype(s)(-1)) {
++    return INADDR_LOOPBACK;
++  }
++  sockaddr_in to{};
++  to.sin_family = AF_INET;
++  to.sin_port = htons(9);
++  to.sin_addr.s_addr = htonl(0xC0000201);  // 192.0.2.1 (TEST-NET-1)
++  uint32_t result = INADDR_LOOPBACK;
++  if (connect(s, reinterpret_cast<sockaddr*>(&to), sizeof(to)) == 0) {
++    sockaddr_in local{};
++    socklen_t len = sizeof(local);
++    if (getsockname(s, reinterpret_cast<sockaddr*>(&local), &len) == 0 && local.sin_addr.s_addr) {
++      result = ntohl(local.sin_addr.s_addr);
++    }
++  }
++  rex::net::socket_close(static_cast<rex::net::SocketHandle>(s));
++  return result;
++}
++
++struct Interfaces {
++  std::vector<uint32_t> addresses;   // host byte order
++  std::vector<uint32_t> broadcasts;  // host byte order
++};
++
++const Interfaces& HostInterfaces() {
++  static const Interfaces interfaces = [] {
++    Interfaces result;
++#if !REX_PLATFORM_WIN32
++    ifaddrs* list = nullptr;
++    if (getifaddrs(&list) == 0) {
++      for (ifaddrs* it = list; it; it = it->ifa_next) {
++        if (!it->ifa_addr || it->ifa_addr->sa_family != AF_INET || !(it->ifa_flags & IFF_UP)) {
++          continue;
++        }
++        result.addresses.push_back(ntohl(reinterpret_cast<sockaddr_in*>(it->ifa_addr)->sin_addr.s_addr));
++        if ((it->ifa_flags & IFF_BROADCAST) && !(it->ifa_flags & IFF_LOOPBACK) && it->ifa_broadaddr) {
++          uint32_t b = ntohl(reinterpret_cast<sockaddr_in*>(it->ifa_broadaddr)->sin_addr.s_addr);
++          if (b && std::find(result.broadcasts.begin(), result.broadcasts.end(), b) == result.broadcasts.end()) {
++            result.broadcasts.push_back(b);
++          }
++        }
++      }
++      freeifaddrs(list);
++    }
++#endif
++    return result;
++  }();
++  return interfaces;
++}
++
++int MapHostError(int error) {
++#if REX_PLATFORM_WIN32
++  return error;
++#else
++  switch (error) {
++    case 0: return 0;
++    case EWOULDBLOCK: return 10035;  // WSAEWOULDBLOCK (EAGAIN is the same value on Linux)
++    case EINPROGRESS: return 10036;
++    case EALREADY: return 10037;
++    case ENOTSOCK: return 10038;
++    case EDESTADDRREQ: return 10039;
++    case EMSGSIZE: return 10040;
++    case ENOPROTOOPT: return 10042;
++    case EOPNOTSUPP: return 10045;
++    case EADDRINUSE: return 10048;
++    case EADDRNOTAVAIL: return 10049;
++    case ENETDOWN: return 10050;
++    case ENETUNREACH: return 10051;
++    case ECONNABORTED: return 10053;
++    case ECONNRESET: return 10054;
++    case ENOBUFS: return 10055;
++    case EISCONN: return 10056;
++    case ENOTCONN: return 10057;
++    case ETIMEDOUT: return 10060;
++    case ECONNREFUSED: return 10061;
++    case EHOSTUNREACH: return 10065;
++    case EACCES: return 10013;
++    case EFAULT: return 10014;
++    case EINTR: return 10004;
++    default: return 10022;  // WSAEINVAL
++  }
++#endif
++}
++
++}  // namespace
++
++uint32_t LocalAddress() {
++  static const uint32_t address = [] {
++    uint32_t configured = ParseIPv4(REXCVAR_GET(xnet_address));
++    uint32_t result = configured ? configured : DefaultRouteAddress();
++    REXKRNL_INFO("XNet: System Link address {}.{}.{}.{}, port offset {}", result >> 24, (result >> 16) & 0xFF,
++                 (result >> 8) & 0xFF, result & 0xFF, REXCVAR_GET(xnet_port_offset));
++    return result;
++  }();
++  return address;
++}
++
++bool BindToLocalAddress() {
++  return REXCVAR_GET(xnet_bind_to_address);
++}
++
++uint16_t HostPort(uint16_t guest_port) {
++  int offset = REXCVAR_GET(xnet_port_offset);
++  if (guest_port == 0 || guest_port >= 1024 || offset <= 0 || guest_port + offset > 65535) {
++    return guest_port;
++  }
++  return static_cast<uint16_t>(guest_port + offset);
++}
++
++uint16_t GuestPort(uint16_t host_port) {
++  int offset = REXCVAR_GET(xnet_port_offset);
++  if (offset > 0 && host_port > offset && host_port < offset + 1024) {
++    return static_cast<uint16_t>(host_port - offset);
++  }
++  return host_port;
++}
++
++bool IsLocalAddress(uint32_t ip) {
++  if (ip == LocalAddress() || (ip >> 24) == 127) {
++    return true;
++  }
++  const auto& addresses = HostInterfaces().addresses;
++  return std::find(addresses.begin(), addresses.end(), ip) != addresses.end();
++}
++
++std::vector<uint32_t> BroadcastTargets() {
++  static const std::vector<uint32_t> targets = [] {
++    std::vector<uint32_t> result;
++    if (!BindToLocalAddress()) {
++      result = HostInterfaces().broadcasts;
++      if (result.empty()) {
++        result.push_back(INADDR_BROADCAST);
++      }
++    }
++    std::string peers = REXCVAR_GET(xnet_peers);
++    size_t pos = 0;
++    while (pos <= peers.size()) {
++      size_t end = peers.find(',', pos);
++      if (end == std::string::npos) {
++        end = peers.size();
++      }
++      std::string item = peers.substr(pos, end - pos);
++      item.erase(std::remove_if(item.begin(), item.end(), [](char c) { return c == ' ' || c == '\t'; }), item.end());
++      if (uint32_t ip = ParseIPv4(item); ip && ip != LocalAddress()) {
++        result.push_back(ip);
++      }
++      pos = end + 1;
++    }
++    for (uint32_t ip : result) {
++      REXKRNL_INFO("XNet: broadcasts go to {}.{}.{}.{}", ip >> 24, (ip >> 16) & 0xFF, (ip >> 8) & 0xFF, ip & 0xFF);
++    }
++    return result;
++  }();
++  return targets;
++}
++
++void FillXnAddr(uint8_t* xnaddr, uint32_t ip) {
++  std::memset(xnaddr, 0, 36);
++  uint32_t be_ip = htonl(ip);
++  std::memcpy(xnaddr + 0, &be_ip, 4);  // ina
++  // inaOnline (4) and wPortOnline (2) stay zero: not on Xbox Live.
++  // abEnet: a locally administered MAC derived from the address, unique per player.
++  xnaddr[10] = 0x02;
++  xnaddr[11] = 0x52;
++  std::memcpy(xnaddr + 12, &be_ip, 4);
++}
++
++void FillLocalXnAddr(uint8_t* xnaddr) {
++  FillXnAddr(xnaddr, LocalAddress());
++}
++
++void Random(uint8_t* out, size_t len) {
++  static std::mutex mutex;
++  static std::mt19937_64 engine{std::random_device{}()};
++  std::lock_guard<std::mutex> lock(mutex);
++  for (size_t i = 0; i < len; ++i) {
++    out[i] = static_cast<uint8_t>(engine());
++  }
++}
++
++int LastError() {
++  return g_last_error;
++}
++
++void SetLastError(int error) {
++  g_last_error = error;
++}
++
++void SetLastErrorFromHost() {
++#if REX_PLATFORM_WIN32
++  g_last_error = WSAGetLastError();
++#else
++  g_last_error = MapHostError(errno);
++#endif
++}
++
++}  // namespace xnet
++
++namespace {
++
++constexpr uint32_t kGuestBroadcast = 0xFFFFFFFF;
++
++std::string Describe(uint32_t ip, uint16_t port) {
++  return fmt::format("{}.{}.{}.{}:{}", ip >> 24, (ip >> 16) & 0xFF, (ip >> 8) & 0xFF, ip & 0xFF, port);
++}
++
++#define XNET_LOG(...)                       \
++  do {                                      \
++    if (REXCVAR_GET(xnet_log_packets)) {    \
++      REXKRNL_INFO(__VA_ARGS__);            \
++    }                                       \
++  } while (0)
++
++sockaddr_in ToHost(const N_XSOCKADDR_IN* guest) {
++  sockaddr_in host{};
++  host.sin_family = AF_INET;
++  host.sin_port = htons(xnet::HostPort(guest->sin_port));
++  host.sin_addr.s_addr = htonl(guest->sin_addr);
++  return host;
++}
++
++void ToGuest(const sockaddr_in& host, N_XSOCKADDR_IN* guest) {
++  guest->sin_family = 2;
++  guest->sin_port = xnet::GuestPort(ntohs(host.sin_port));
++  guest->sin_addr = ntohl(host.sin_addr.s_addr);
++  std::memset(guest->x_sin_zero, 0, sizeof(guest->x_sin_zero));
++}
++
++uint32_t LoadGuestU32(const void* p) {
++  uint32_t v;
++  std::memcpy(&v, p, 4);
++  return rex::byte_swap(v);
++}
++
++void StoreGuestU32(void* p, uint32_t v) {
++  v = rex::byte_swap(v);
++  std::memcpy(p, &v, 4);
++}
++
++}  // namespace
++
+ XSocket::XSocket(KernelState* kernel_state) : XObject(kernel_state, kObjectType) {}
+ 
+ XSocket::XSocket(KernelState* kernel_state, uint64_t native_handle)
+@@ -54,14 +340,27 @@
+ 
+   native_handle_ = socket(af, type, proto);
+   if (native_handle_ == uint64_t(-1)) {
++    xnet::SetLastErrorFromHost();
+     return X_STATUS_UNSUCCESSFUL;
+   }
+ 
++  XNET_LOG("XNet socket {:X}: type {} protocol {}", native_handle_, int(type), int(proto_));
++  if (type == Type::X_SOCK_DGRAM) {
++    // Xbox datagram sockets can always reach the System Link broadcast; the host needs SO_BROADCAST for that.
++    int one = 1;
++    setsockopt(static_cast<int>(native_handle_), SOL_SOCKET, SO_BROADCAST, reinterpret_cast<char*>(&one),
++               sizeof(one));
++  }
++
+   return X_STATUS_SUCCESS;
+ }
+ 
+ X_STATUS XSocket::Close() {
++  if (native_handle_ == uint64_t(-1)) {
++    return X_STATUS_SUCCESS;
++  }
+   int ret = rex::net::socket_close(native_handle_);
++  native_handle_ = uint64_t(-1);
+   if (ret != 0) {
+     return X_STATUS_UNSUCCESSFUL;
+   }
+@@ -70,39 +369,168 @@
+ }
+ 
+ X_STATUS XSocket::SetOption(uint32_t level, uint32_t optname, void* optval_ptr, uint32_t optlen) {
++  auto* optval = static_cast<uint8_t*>(optval_ptr);
+   if (level == 0xFFFF && (optname == 0x5801 || optname == 0x5802)) {
+     // Disable socket encryption
+     secure_ = false;
+     return X_STATUS_SUCCESS;
+   }
+ 
+-  int ret = setsockopt(native_handle_, level, optname, (char*)optval_ptr, optlen);
+-  if (ret < 0) {
+-    // TODO: WSAGetLastError()
+-    return X_STATUS_UNSUCCESSFUL;
++  // The guest uses the Windows constants and big-endian values.
++  int host_level = -1;
++  int host_name = -1;
++  if (level == 0xFFFF) {
++    host_level = SOL_SOCKET;
++    switch (optname) {
++      case 0x0004: host_name = SO_REUSEADDR; break;
++      case 0x0008: host_name = SO_KEEPALIVE; break;
++      case 0x0020: host_name = SO_BROADCAST; broadcast_socket_ = true; break;
++      case 0x1001: host_name = SO_SNDBUF; break;
++      case 0x1002: host_name = SO_RCVBUF; break;
++      case 0x0080: {  // SO_LINGER: two big-endian u16
++        if (optlen < 4) return X_STATUS_INVALID_PARAMETER;
++        linger l{};
++        l.l_onoff = (optval[0] << 8) | optval[1];
++        l.l_linger = (optval[2] << 8) | optval[3];
++        if (setsockopt(static_cast<int>(native_handle_), SOL_SOCKET, SO_LINGER, reinterpret_cast<char*>(&l),
++                       sizeof(l)) < 0) {
++          xnet::SetLastErrorFromHost();
++          return X_STATUS_UNSUCCESSFUL;
++        }
++        return X_STATUS_SUCCESS;
++      }
++      case 0x1005:    // SO_SNDTIMEO (milliseconds)
++      case 0x1006: {  // SO_RCVTIMEO
++        if (optlen < 4) return X_STATUS_INVALID_PARAMETER;
++        uint32_t ms = LoadGuestU32(optval);
++#if REX_PLATFORM_WIN32
++        DWORD value = ms;
++        const char* data = reinterpret_cast<const char*>(&value);
++        int size = sizeof(value);
++#else
++        timeval value{static_cast<time_t>(ms / 1000), static_cast<suseconds_t>((ms % 1000) * 1000)};
++        const char* data = reinterpret_cast<const char*>(&value);
++        socklen_t size = sizeof(value);
++#endif
++        setsockopt(static_cast<int>(native_handle_), SOL_SOCKET, optname == 0x1005 ? SO_SNDTIMEO : SO_RCVTIMEO,
++                   data, size);
++        return X_STATUS_SUCCESS;
++      }
++      default: break;
++    }
++  } else if (level == 6 && optname == 1) {  // IPPROTO_TCP, TCP_NODELAY
++    host_level = IPPROTO_TCP;
++    host_name = TCP_NODELAY;
+   }
+ 
+-  // SO_BROADCAST
+-  if (level == 0xFFFF && optname == 0x0020) {
+-    broadcast_socket_ = true;
++  if (host_name < 0) {
++    REXKRNL_DEBUG("XSocket::SetOption: ignoring level {:X} option {:X}", level, optname);
++    return X_STATUS_SUCCESS;
+   }
++  int value = optlen >= 4 ? static_cast<int>(LoadGuestU32(optval)) : (optlen ? optval[0] : 0);
++  if (setsockopt(static_cast<int>(native_handle_), host_level, host_name, reinterpret_cast<char*>(&value),
++                 sizeof(value)) < 0) {
++    xnet::SetLastErrorFromHost();
++    return X_STATUS_UNSUCCESSFUL;
++  }
++  return X_STATUS_SUCCESS;
++}
+ 
++X_STATUS XSocket::GetOption(uint32_t level, uint32_t optname, uint8_t* optval_ptr, uint32_t* optlen) {
++  int host_level = SOL_SOCKET;
++  int host_name = -1;
++  if (level == 0xFFFF) {
++    switch (optname) {
++      case 0x0004: host_name = SO_REUSEADDR; break;
++      case 0x0008: host_name = SO_KEEPALIVE; break;
++      case 0x0020: host_name = SO_BROADCAST; break;
++      case 0x1001: host_name = SO_SNDBUF; break;
++      case 0x1002: host_name = SO_RCVBUF; break;
++      case 0x1007: host_name = SO_ERROR; break;
++      case 0x1008: host_name = SO_TYPE; break;
++      default: break;
++    }
++  } else if (level == 6 && optname == 1) {
++    host_level = IPPROTO_TCP;
++    host_name = TCP_NODELAY;
++  }
++  uint32_t result = 0;
++  if (host_name >= 0) {
++    int value = 0;
++    socklen_t len = sizeof(value);
++    if (getsockopt(static_cast<int>(native_handle_), host_level, host_name, reinterpret_cast<char*>(&value), &len) <
++        0) {
++      xnet::SetLastErrorFromHost();
++      return X_STATUS_UNSUCCESSFUL;
++    }
++#if !REX_PLATFORM_WIN32
++    if (host_name == SO_ERROR && value) {
++      errno = value;
++      xnet::SetLastErrorFromHost();
++      value = xnet::LastError();
++    }
++#endif
++    result = static_cast<uint32_t>(value);
++  }
++  if (optlen && *optlen >= 4 && optval_ptr) {
++    StoreGuestU32(optval_ptr, result);
++    *optlen = 4;
++  }
+   return X_STATUS_SUCCESS;
+ }
+ 
++bool XSocket::SetNonBlocking(bool enable) {
++#if REX_PLATFORM_WIN32
++  u_long value = enable ? 1 : 0;
++  return rex::net::socket_ioctl(native_handle_, FIONBIO, reinterpret_cast<uint8_t*>(&value)) == 0;
++#else
++  int fd = static_cast<int>(native_handle_);
++  int flags = fcntl(fd, F_GETFL, 0);
++  if (flags < 0) return false;
++  return fcntl(fd, F_SETFL, enable ? (flags | O_NONBLOCK) : (flags & ~O_NONBLOCK)) == 0;
++#endif
++}
++
+ X_STATUS XSocket::IOControl(uint32_t cmd, uint8_t* arg_ptr) {
+-  int ret = rex::net::socket_ioctl(native_handle_, cmd, arg_ptr);
+-  if (ret < 0) {
+-    // TODO: Get last error
+-    return X_STATUS_UNSUCCESSFUL;
++  switch (cmd) {
++    case 0x8004667E:  // FIONBIO
++      if (!SetNonBlocking(arg_ptr && LoadGuestU32(arg_ptr) != 0)) {
++        xnet::SetLastErrorFromHost();
++        return X_STATUS_UNSUCCESSFUL;
++      }
++      return X_STATUS_SUCCESS;
++    case 0x4004667F: {  // FIONREAD
++#if REX_PLATFORM_WIN32
++      u_long value = 0;
++#else
++      int value = 0;
++#endif
++      if (rex::net::socket_ioctl(native_handle_, FIONREAD, reinterpret_cast<uint8_t*>(&value)) < 0) {
++        xnet::SetLastErrorFromHost();
++        return X_STATUS_UNSUCCESSFUL;
++      }
++      if (arg_ptr) StoreGuestU32(arg_ptr, static_cast<uint32_t>(value));
++      return X_STATUS_SUCCESS;
++    }
++    default:
++      REXKRNL_WARN("XSocket::IOControl: unsupported command {:08X}", cmd);
++      return X_STATUS_UNSUCCESSFUL;
+   }
+-
+-  return X_STATUS_SUCCESS;
+ }
+ 
+ X_STATUS XSocket::Connect(N_XSOCKADDR* name, int name_len) {
+-  int ret = connect(native_handle_, (sockaddr*)name, name_len);
++  sockaddr_in host = ToHost(reinterpret_cast<N_XSOCKADDR_IN*>(name));
++  int ret = connect(native_handle_, reinterpret_cast<sockaddr*>(&host), sizeof(host));
+   if (ret < 0) {
++    xnet::SetLastErrorFromHost();
++#if !REX_PLATFORM_WIN32
++    // Winsock reports a non-blocking connect in progress as WSAEWOULDBLOCK, POSIX as EINPROGRESS.
++    if (errno == EINPROGRESS) {
++      xnet::SetLastError(10035);  // WSAEWOULDBLOCK
++    }
++#endif
++    XNET_LOG("XNet socket {:X}: connect {} -> error {}", native_handle_,
++             Describe(ntohl(host.sin_addr.s_addr), ntohs(host.sin_port)), xnet::LastError());
+     return X_STATUS_UNSUCCESSFUL;
+   }
+ 
+@@ -110,20 +538,31 @@
+ }
+ 
+ X_STATUS XSocket::Bind(N_XSOCKADDR_IN* name, int name_len) {
+-  int ret = bind(native_handle_, (sockaddr*)name, name_len);
++  sockaddr_in host = ToHost(name);
++  if (name->sin_addr == 0 && xnet::BindToLocalAddress()) {
++    host.sin_addr.s_addr = htonl(xnet::LocalAddress());
++  }
++  int ret = bind(native_handle_, reinterpret_cast<sockaddr*>(&host), sizeof(host));
+   if (ret < 0) {
++    xnet::SetLastErrorFromHost();
++    REXKRNL_WARN("XSocket::Bind: guest port {} (host {}) failed, error {}", uint16_t(name->sin_port),
++                 ntohs(host.sin_port), xnet::LastError());
+     return X_STATUS_UNSUCCESSFUL;
+   }
+ 
+   bound_ = true;
+   bound_port_ = name->sin_port;
++  host_port_ = 0;
++  REXKRNL_INFO("XSocket: bound guest port {} as host port {}", uint16_t(name->sin_port), ntohs(host.sin_port));
+ 
+   return X_STATUS_SUCCESS;
+ }
+ 
+ X_STATUS XSocket::Listen(int backlog) {
+   int ret = listen(native_handle_, backlog);
++  XNET_LOG("XNet socket {:X}: listen -> {}", native_handle_, ret);
+   if (ret < 0) {
++    xnet::SetLastErrorFromHost();
+     return X_STATUS_UNSUCCESSFUL;
+   }
+ 
+@@ -131,17 +570,18 @@
+ }
+ 
+ object_ref<XSocket> XSocket::Accept(N_XSOCKADDR* name, int* name_len) {
+-  sockaddr n_sockaddr;
+-  socklen_t n_name_len = sizeof(sockaddr);
+-  uintptr_t ret = accept(native_handle_, &n_sockaddr, &n_name_len);
++  sockaddr_in host{};
++  socklen_t host_len = sizeof(host);
++  uintptr_t ret = accept(native_handle_, reinterpret_cast<sockaddr*>(&host), &host_len);
+   if (ret == uintptr_t(-1)) {
+-    std::memset(name, 0, *name_len);
++    xnet::SetLastErrorFromHost();
+     *name_len = 0;
+     return nullptr;
+   }
++  XNET_LOG("XNet socket {:X}: accepted {}", native_handle_, Describe(ntohl(host.sin_addr.s_addr), ntohs(host.sin_port)));
+ 
+-  std::memcpy(name, &n_sockaddr, n_name_len);
+-  *name_len = n_name_len;
++  ToGuest(host, reinterpret_cast<N_XSOCKADDR_IN*>(name));
++  *name_len = sizeof(N_XSOCKADDR_IN);
+ 
+   // Create a kernel object to represent the new socket, and copy parameters
+   // over.
+@@ -153,83 +593,127 @@
+   return socket;
+ }
+ 
++bool XSocket::GetSockName(N_XSOCKADDR_IN* name) {
++  sockaddr_in host{};
++  socklen_t len = sizeof(host);
++  if (getsockname(native_handle_, reinterpret_cast<sockaddr*>(&host), &len) < 0) {
++    xnet::SetLastErrorFromHost();
++    return false;
++  }
++  ToGuest(host, name);
++  if (name->sin_addr == 0) {
++    name->sin_addr = xnet::LocalAddress();
++  }
++  return true;
++}
++
++bool XSocket::GetPeerName(N_XSOCKADDR_IN* name) {
++  sockaddr_in host{};
++  socklen_t len = sizeof(host);
++  if (getpeername(native_handle_, reinterpret_cast<sockaddr*>(&host), &len) < 0) {
++    xnet::SetLastErrorFromHost();
++    return false;
++  }
++  ToGuest(host, name);
++  return true;
++}
++
+ int XSocket::Shutdown(int how) {
+-  return shutdown(native_handle_, how);
++  int ret = shutdown(native_handle_, how);
++  if (ret < 0) xnet::SetLastErrorFromHost();
++  return ret;
+ }
+ 
+ int XSocket::Recv(uint8_t* buf, uint32_t buf_len, uint32_t flags) {
+-  return recv(native_handle_, reinterpret_cast<char*>(buf), buf_len, flags);
++  int ret = recv(native_handle_, reinterpret_cast<char*>(buf), buf_len, flags);
++  if (ret < 0) xnet::SetLastErrorFromHost();
++  if (ret >= 0 || xnet::LastError() != 10035) {
++    XNET_LOG("XNet socket {:X}: recv -> {}", native_handle_, ret < 0 ? -xnet::LastError() : ret);
++  }
++  return ret;
+ }
+ 
+ int XSocket::RecvFrom(uint8_t* buf, uint32_t buf_len, uint32_t flags, N_XSOCKADDR_IN* from,
+                       uint32_t* from_len) {
+-  // Pop from secure packets first
+-  // TODO(DrChat): Enable when I commit XNet
+-  /*
+-  {
+-    std::lock_guard<std::mutex> lock(incoming_packet_mutex_);
+-    if (incoming_packets_.size()) {
+-      packet* pkt = (packet*)incoming_packets_.front();
+-      int data_len = pkt->data_len;
+-      std::memcpy(buf, pkt->data, std::min((uint32_t)pkt->data_len, buf_len));
+-
+-      from->sin_family = 2;
+-      from->sin_addr = pkt->src_ip;
+-      from->sin_port = pkt->src_port;
+-
+-      incoming_packets_.pop();
+-      uint8_t* pkt_ui8 = (uint8_t*)pkt;
+-      delete[] pkt_ui8;
+-
+-      return data_len;
+-    }
+-  }
+-  */
+-
+-  sockaddr_in nfrom;
+-  socklen_t nfromlen = sizeof(sockaddr_in);
+-  int ret = recvfrom(native_handle_, reinterpret_cast<char*>(buf), buf_len, flags,
+-                     (sockaddr*)&nfrom, &nfromlen);
+-  if (from) {
+-    from->sin_family = nfrom.sin_family;
+-    from->sin_addr = ntohl(nfrom.sin_addr.s_addr);  // BE <- BE
+-    from->sin_port = nfrom.sin_port;
+-    std::memset(from->x_sin_zero, 0, sizeof(from->x_sin_zero));
+-  }
+-
+-  if (from_len) {
+-    *from_len = nfromlen;
++  for (;;) {
++    sockaddr_in nfrom{};
++    socklen_t nfromlen = sizeof(sockaddr_in);
++    int ret = recvfrom(native_handle_, reinterpret_cast<char*>(buf), buf_len, flags,
++                       reinterpret_cast<sockaddr*>(&nfrom), &nfromlen);
++    if (ret < 0) {
++#if !REX_PLATFORM_WIN32
++      // An ICMP port-unreachable from an earlier send; Xbox UDP sockets do not report it.
++      if (errno == ECONNREFUSED && type_ == Type::X_SOCK_DGRAM) {
++        continue;
++      }
++#endif
++      xnet::SetLastErrorFromHost();
++      if (xnet::LastError() != 10035) {
++        XNET_LOG("XNet socket {:X}: recvfrom error {}", native_handle_, xnet::LastError());
++      }
++      return ret;
++    }
++    if (type_ == Type::X_SOCK_DGRAM && xnet::IsLocalAddress(ntohl(nfrom.sin_addr.s_addr))) {
++      // Our own broadcast came back: a console does not receive its own System Link broadcasts.
++      if (!host_port_) {
++        sockaddr_in local{};
++        socklen_t len = sizeof(local);
++        if (getsockname(native_handle_, reinterpret_cast<sockaddr*>(&local), &len) == 0) {
++          host_port_ = ntohs(local.sin_port);
++        }
++      }
++      if (ntohs(nfrom.sin_port) == host_port_ &&
++          (!xnet::BindToLocalAddress() || ntohl(nfrom.sin_addr.s_addr) == xnet::LocalAddress())) {
++        continue;
++      }
++    }
++    if (from) {
++      ToGuest(nfrom, from);
++    }
++    if (from_len) {
++      *from_len = sizeof(XSOCKADDR_IN);
++    }
++    XNET_LOG("XNet socket {:X}: {} bytes from {}", native_handle_, ret,
++             Describe(ntohl(nfrom.sin_addr.s_addr), ntohs(nfrom.sin_port)));
++    return ret;
+   }
+-
+-  return ret;
+ }
+ 
+ int XSocket::Send(const uint8_t* buf, uint32_t buf_len, uint32_t flags) {
+-  return send(native_handle_, reinterpret_cast<const char*>(buf), buf_len, flags);
++  int ret = send(native_handle_, reinterpret_cast<const char*>(buf), buf_len, flags);
++  if (ret < 0) xnet::SetLastErrorFromHost();
++  XNET_LOG("XNet socket {:X}: send {} bytes -> {}", native_handle_, buf_len, ret < 0 ? -xnet::LastError() : ret);
++  return ret;
+ }
+ 
+ int XSocket::SendTo(uint8_t* buf, uint32_t buf_len, uint32_t flags, N_XSOCKADDR_IN* to,
+                     uint32_t to_len) {
+-  // Send 2 copies of the packet: One to XNet (for network security) and an
+-  // unencrypted copy for other Xenia hosts.
+-  // TODO(DrChat): Enable when I commit XNet.
+-  /*
+-  auto xam = kernel_state()->GetKernelModule<xam::XamModule>("xam.xex");
+-  auto xnet = xam->xnet();
+-  if (xnet) {
+-    xnet->SendPacket(this, to, buf, buf_len);
+-  }
+-  */
+-
+-  sockaddr_in nto;
+-  if (to) {
+-    nto.sin_addr.s_addr = to->sin_addr;
+-    nto.sin_family = to->sin_family;
+-    nto.sin_port = to->sin_port;
++  if (!to || !to_len) {
++    return Send(buf, buf_len, flags);
+   }
+-
+-  return sendto(native_handle_, reinterpret_cast<char*>(buf), buf_len, flags,
+-                to ? (sockaddr*)&nto : nullptr, to_len);
++  sockaddr_in nto = ToHost(to);
++  if (to->sin_addr == kGuestBroadcast) {
++    // System Link discovery: every interface's broadcast address and the configured peers.
++    int result = -1;
++    XNET_LOG("XNet socket {:X}: broadcast {} bytes to port {}", native_handle_, buf_len, ntohs(nto.sin_port));
++    for (uint32_t target : xnet::BroadcastTargets()) {
++      nto.sin_addr.s_addr = htonl(target);
++      int ret = sendto(native_handle_, reinterpret_cast<char*>(buf), buf_len, flags,
++                       reinterpret_cast<sockaddr*>(&nto), sizeof(nto));
++      if (ret >= 0) {
++        result = ret;
++      } else if (result < 0) {
++        xnet::SetLastErrorFromHost();
++      }
++    }
++    return result;
++  }
++  int ret = sendto(native_handle_, reinterpret_cast<char*>(buf), buf_len, flags,
++                   reinterpret_cast<sockaddr*>(&nto), sizeof(nto));
++  if (ret < 0) xnet::SetLastErrorFromHost();
++  XNET_LOG("XNet socket {:X}: send {} bytes to {} -> {}", native_handle_, buf_len,
++           Describe(ntohl(nto.sin_addr.s_addr), ntohs(nto.sin_port)), ret < 0 ? -xnet::LastError() : ret);
++  return ret;
+ }
+ 
+ bool XSocket::QueuePacket(uint32_t src_ip, uint16_t src_port, const uint8_t* buf, size_t len) {
+diff --git a/src/system/xam/user_profile.cpp b/src/system/xam/user_profile.cpp
+--- a/src/system/xam/user_profile.cpp
++++ b/src/system/xam/user_profile.cpp
+@@ -9,6 +9,9 @@
+  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
+  */
+ 
++#include <rex/cvar.h>
++#include <string>
++#include <cstdlib>
+ #include <sstream>
+ 
+ #include <fmt/format.h>
+@@ -17,6 +20,10 @@
+ #include <rex/system/kernel_state.h>
+ #include <rex/system/xam/user_profile.h>
+ 
++REXCVAR_DEFINE_STRING(user_xuid, "", "User",
++                      "Profile XUID in hex (empty: B13EBABEBABEBABE). System Link players need different ones");
++REXCVAR_DEFINE_STRING(user_name, "", "User", "Profile gamertag, up to 15 characters (empty: User)");
++
+ namespace rex {
+ namespace system {
+ namespace xam {
+@@ -27,6 +34,16 @@
+   // "You do not have permissions to perform this operation."
+   xuid_ = 0xB13EBABEBABEBABE;
+   name_ = "User";
++  // System Link players need distinct identities: titles drop a peer whose XUID matches their own.
++  if (const std::string xuid = REXCVAR_GET(user_xuid); !xuid.empty()) {
++    uint64_t value = std::strtoull(xuid.c_str(), nullptr, 16);
++    if (value && !(value & 0x00C0000000000000ull)) {
++      xuid_ = value;
++    }
++  }
++  if (const std::string name = REXCVAR_GET(user_name); !name.empty()) {
++    name_ = name.substr(0, 15);
++  }
+ 
+   // https://cs.rin.ru/forum/viewtopic.php?f=38&t=60668&hilit=gfwl+live&start=195
+   // https://github.com/arkem/py360/blob/master/py360/constants.py

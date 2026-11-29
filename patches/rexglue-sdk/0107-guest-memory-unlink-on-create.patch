@@ -1,0 +1,14 @@
+diff --git a/src/core/memory_posix.cpp b/src/core/memory_posix.cpp
+--- a/src/core/memory_posix.cpp
++++ b/src/core/memory_posix.cpp
+@@ -483,6 +483,10 @@
+     shm_unlink(full_path.c_str());
+     return kFileMappingHandleInvalid;
+   }
++  // Only the descriptor is used from here on. Unlinking now means a crash or kill cannot leave the object (the whole
++  // guest address space, several GB of tmpfs) in /dev/shm until reboot; CloseFileMappingHandle's unlink then finds
++  // nothing to remove.
++  shm_unlink(full_path.c_str());
+   return static_cast<FileMappingHandle>(ret);
+ #endif
+ }
