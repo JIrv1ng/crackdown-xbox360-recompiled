@@ -844,7 +844,7 @@ diff --git a/src/system/xsocket.cpp b/src/system/xsocket.cpp
  #include <rex/net/socket.h>
  
  // Standard socket types used by Xbox API emulation
-@@ -28,11 +36,289 @@
+@@ -28,11 +36,315 @@
  #include <arpa/inet.h>
  #include <netinet/in.h>
  #include <netinet/ip.h>
@@ -912,7 +912,19 @@ diff --git a/src/system/xsocket.cpp b/src/system/xsocket.cpp
 +struct Interfaces {
 +  std::vector<uint32_t> addresses;   // host byte order
 +  std::vector<uint32_t> broadcasts;  // host byte order
++  // Addresses of real LAN interfaces: broadcast-capable, not loopback, not a VPN tunnel (point-to-point, no
++  // broadcast: WireGuard, Tailscale) or a virtual machine / container bridge.
++  std::vector<uint32_t> lan;
 +};
++
++bool VirtualBridge(const char* name) {
++  for (const char* prefix : {"virbr", "docker", "br-", "veth", "lxc", "vmnet", "vboxnet", "podman", "cni"}) {
++    if (std::strncmp(name, prefix, std::strlen(prefix)) == 0) {
++      return true;
++    }
++  }
++  return false;
++}
 +
 +const Interfaces& HostInterfaces() {
 +  static const Interfaces interfaces = [] {
@@ -929,6 +941,9 @@ diff --git a/src/system/xsocket.cpp b/src/system/xsocket.cpp
 +          uint32_t b = ntohl(reinterpret_cast<sockaddr_in*>(it->ifa_broadaddr)->sin_addr.s_addr);
 +          if (b && std::find(result.broadcasts.begin(), result.broadcasts.end(), b) == result.broadcasts.end()) {
 +            result.broadcasts.push_back(b);
++          }
++          if (!(it->ifa_flags & IFF_POINTOPOINT) && !VirtualBridge(it->ifa_name)) {
++            result.lan.push_back(result.addresses.back());
 +          }
 +        }
 +      }
@@ -979,7 +994,18 @@ diff --git a/src/system/xsocket.cpp b/src/system/xsocket.cpp
 +uint32_t LocalAddress() {
 +  static const uint32_t address = [] {
 +    uint32_t configured = ParseIPv4(REXCVAR_GET(xnet_address));
-+    uint32_t result = configured ? configured : DefaultRouteAddress();
++    uint32_t result = configured;
++    if (!result) {
++      // A VPN that takes the default route (Mullvad, a corporate VPN) must not become the System Link address: LAN
++      // peers would send game traffic to the tunnel. Use the default route's address only when it is a LAN interface.
++      const auto& lan = HostInterfaces().lan;
++      const uint32_t route = DefaultRouteAddress();
++      if (std::find(lan.begin(), lan.end(), route) != lan.end() || lan.empty()) {
++        result = route;
++      } else {
++        result = lan.front();
++      }
++    }
 +    REXKRNL_INFO("XNet: System Link address {}.{}.{}.{}, port offset {}", result >> 24, (result >> 16) & 0xFF,
 +                 (result >> 8) & 0xFF, result & 0xFF, REXCVAR_GET(xnet_port_offset));
 +    return result;
@@ -1134,7 +1160,7 @@ diff --git a/src/system/xsocket.cpp b/src/system/xsocket.cpp
  XSocket::XSocket(KernelState* kernel_state) : XObject(kernel_state, kObjectType) {}
  
  XSocket::XSocket(KernelState* kernel_state, uint64_t native_handle)
-@@ -54,14 +340,27 @@
+@@ -54,14 +366,27 @@
  
    native_handle_ = socket(af, type, proto);
    if (native_handle_ == uint64_t(-1)) {
@@ -1162,7 +1188,7 @@ diff --git a/src/system/xsocket.cpp b/src/system/xsocket.cpp
    if (ret != 0) {
      return X_STATUS_UNSUCCESSFUL;
    }
-@@ -70,39 +369,168 @@
+@@ -70,39 +395,168 @@
  }
  
  X_STATUS XSocket::SetOption(uint32_t level, uint32_t optname, void* optval_ptr, uint32_t optlen) {
@@ -1230,13 +1256,13 @@ diff --git a/src/system/xsocket.cpp b/src/system/xsocket.cpp
 +  if (host_name < 0) {
 +    REXKRNL_DEBUG("XSocket::SetOption: ignoring level {:X} option {:X}", level, optname);
 +    return X_STATUS_SUCCESS;
-   }
++  }
 +  int value = optlen >= 4 ? static_cast<int>(LoadGuestU32(optval)) : (optlen ? optval[0] : 0);
 +  if (setsockopt(static_cast<int>(native_handle_), host_level, host_name, reinterpret_cast<char*>(&value),
 +                 sizeof(value)) < 0) {
 +    xnet::SetLastErrorFromHost();
 +    return X_STATUS_UNSUCCESSFUL;
-+  }
+   }
 +  return X_STATUS_SUCCESS;
 +}
  
@@ -1345,7 +1371,7 @@ diff --git a/src/system/xsocket.cpp b/src/system/xsocket.cpp
      return X_STATUS_UNSUCCESSFUL;
    }
  
-@@ -110,20 +538,31 @@
+@@ -110,20 +564,31 @@
  }
  
  X_STATUS XSocket::Bind(N_XSOCKADDR_IN* name, int name_len) {
@@ -1378,7 +1404,7 @@ diff --git a/src/system/xsocket.cpp b/src/system/xsocket.cpp
      return X_STATUS_UNSUCCESSFUL;
    }
  
-@@ -131,17 +570,18 @@
+@@ -131,17 +596,18 @@
  }
  
  object_ref<XSocket> XSocket::Accept(N_XSOCKADDR* name, int* name_len) {
@@ -1403,7 +1429,7 @@ diff --git a/src/system/xsocket.cpp b/src/system/xsocket.cpp
  
    // Create a kernel object to represent the new socket, and copy parameters
    // over.
-@@ -153,83 +593,127 @@
+@@ -153,83 +619,127 @@
    return socket;
  }
  
