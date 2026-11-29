@@ -36,6 +36,10 @@ REXCVAR_DEFINE_INT32(crackdown_debug_frame_dips, 0, "Crackdown",
                      "Developer test of uneven frame rates: 0 off, else the maximum extra delay in ms (up to 100) added "
                      "before frames, sweeping from none to full every 6 s with random jitter and rare stalls of twice it");
 
+REXCVAR_DEFINE_INT32(crackdown_network_frame_rate, 60, "Crackdown",
+                     "Frame rate of System Link games, 30 or 60. Every player in the game must use the same value: the "
+                     "peers simulate in lockstep with the same fixed step");
+
 namespace {
 
 using crackdown::FrameStep;
@@ -70,8 +74,10 @@ double g_logical_tick_fraction = 0.0;
 double g_frame_ms_fraction = 0.0;
 int g_logged_rate = -1;
 // A System Link game runs in lockstep: each peer advances +16 once per frame and only after both peers' input for
-// that tick has arrived, and both must simulate every tick with the same step. So while a network session exists the
-// title keeps its shipped fixed 1/30 s step, untouched: no catch-up ticks, no scaled steps, no variable-step mode.
+// that tick has arrived, and both must simulate every tick with the same step. So while a network session exists
+// every frame is one lockstep tick of a fixed step that never depends on measured time: no catch-up ticks, no scaled
+// steps. At 30 that is the title's own fixed step; at 60 the variable-step mode with a fixed 1/60 s step, +16
+// advanced once per frame, and the frame milliseconds derived from the tick so both peers read the same values.
 std::atomic<bool> g_networked{false};
 
 // 30 and 60 both present at the guest vblank (no host pacing), so a slow frame already shows up as a longer
@@ -85,10 +91,19 @@ crackdown::FrameStep ConsolePacedStep(int rate, double interval) {
   return crackdown::StepFromSeconds(g_console_clock.Take(interval, 1.0 / rate).seconds);
 }
 
+int NetworkFrameRate() {
+  return REXCVAR_GET(crackdown_network_frame_rate) == 30 ? 30 : 60;
+}
+
+// The milliseconds of logical frame `tick` at the network rate (17, 17, 16 ... at 60), identical on every peer.
+uint32_t NetworkFrameMs(uint32_t tick, int rate) {
+  return uint32_t((uint64_t(tick) + 1) * 1000 / rate - uint64_t(tick) * 1000 / rate);
+}
+
 // Set by the launcher before the title starts.
 int FrameRate() {
   if (g_networked.load(std::memory_order_relaxed)) {
-    return crackdown::kOriginalFrameRate;
+    return NetworkFrameRate();
   }
   return crackdown::NormalizeFrameRate(REXCVAR_GET(crackdown_frame_rate));
 }
@@ -196,14 +211,21 @@ void DebugFrameDip() {
 
 // Picks this frame's step; host-paced rates first wait for their release time, 30 and 60 measure the real
 // interval since they are already paced by the guest vblank.
-void BeginFrame(int rate) {
+void BeginFrame(uint8_t* base, int rate) {
   DebugFrameDip();
   const int64_t now = NowNs();
   if (g_networked.load(std::memory_order_relaxed)) {
     g_console_last_ns = now;
     g_console_rate = 0;
     g_logical_tick_fraction = 0.0;
-    g_step = crackdown::FixedFrameStep(crackdown::kOriginalFrameRate);
+    g_step = crackdown::FixedFrameStep(rate);
+    const uint32_t timing = LoadBE32(base, crackdown::Layout().timing_object);
+    g_frame_ms_fraction = 0.0;
+    g_frame_ms.store(NetworkFrameMs(timing ? LoadBE32(base, timing + kLogicalTickOffset) : 0, rate),
+                     std::memory_order_relaxed);
+    g_step_bits.store(std::bit_cast<uint32_t>(g_step.seconds_f), std::memory_order_relaxed);
+    g_original_steps.store(g_step.original_steps, std::memory_order_relaxed);
+    return;
   } else if (crackdown::HostPacedFrameRate(rate)) {
     const crackdown::FramePacer::Frame frame = g_pacer.Next(rate, now);
     WaitUntil(frame.release_ns);
@@ -253,15 +275,14 @@ void LogFrameRate(int rate) {
 void crackdown::hooks::FrameLoop(PPCContext& ctx, uint8_t* base, GuestFunction original) {
   const bool networked = LoadBE32(base, crackdown::Layout().coop_session) != 0;
   if (networked != g_networked.exchange(networked, std::memory_order_relaxed)) {
-    REXLOG_INFO("Frame rate: {}", networked ? "network game, shipped fixed 30 FPS step (lockstep)"
-                                            : "network game over, back to the selected rate");
-    if (networked) {
+    REXLOG_INFO("Frame rate: {}", networked ? "network game, fixed lockstep step" : "network game over");
+    if (networked && !HighFrameRate(NetworkFrameRate())) {
       RestoreFixedStep(base);
     }
   }
   const int rate = FrameRate();
   LogFrameRate(rate);
-  BeginFrame(rate);
+  BeginFrame(base, rate);
   if (HighFrameRate(rate)) {
     SelectVariableStep(base, rate);
   } else if (networked) {
@@ -293,8 +314,14 @@ void crackdown::hooks::TimingUpdate(PPCContext& ctx, uint8_t* base, GuestFunctio
   const bool active = timing && !*GuestByte(base, timing + kSuspendedOffset);
   const uint32_t before = active ? LoadBE32(base, timing + kLogicalTickOffset) : 0;
   original(ctx, base);
-  if (active && !g_networked.load(std::memory_order_relaxed)) {
+  if (!active) {
+    return;
+  }
+  if (!g_networked.load(std::memory_order_relaxed)) {
     SyncLogicalTick(base, timing, LoadBE32(base, timing + kLogicalTickOffset) - before);
+  } else if (HighFrameRate(FrameRate())) {
+    // Variable-step mode leaves +16 alone; the lockstep needs exactly one tick per frame.
+    StoreBE32(base, timing + kLogicalTickOffset, before + 1);
   }
 }
 
@@ -304,6 +331,10 @@ void crackdown::hooks::TimingUpdate(PPCContext& ctx, uint8_t* base, GuestFunctio
 // the port's own frame time, never 0; at 30 the sites use the fixed 33 ms.
 void crackdown::hooks::FrameTimer(PPCContext& ctx, uint8_t* base, GuestFunction original) {
   original(ctx, base);
+  if (HighFrameRate(FrameRate()) && g_networked.load(std::memory_order_relaxed)) {
+    // Published from the first frame on, so neither peer reads a measured value or the 16 ms fallback.
+    *GuestByte(base, crackdown::Layout().measured_frame_valid) = 1;
+  }
   if (HighFrameRate(FrameRate()) && *GuestByte(base, crackdown::Layout().measured_frame_valid)) {
     StoreBE32(base, crackdown::Layout().measured_frame_ms, g_frame_ms.load(std::memory_order_relaxed));
   }
