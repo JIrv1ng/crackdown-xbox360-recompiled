@@ -36,9 +36,10 @@ REXCVAR_DEFINE_INT32(crackdown_debug_frame_dips, 0, "Crackdown",
                      "Developer test of uneven frame rates: 0 off, else the maximum extra delay in ms (up to 100) added "
                      "before frames, sweeping from none to full every 6 s with random jitter and rare stalls of twice it");
 
-REXCVAR_DEFINE_INT32(crackdown_network_frame_rate, 60, "Crackdown",
+REXCVAR_DEFINE_INT32(crackdown_network_frame_rate, 30, "Crackdown",
                      "Frame rate of System Link games, 30 or 60. Every player in the game must use the same value: the "
-                     "peers simulate in lockstep with the same fixed step");
+                     "peers simulate in lockstep with the same fixed step, so game speed follows the frame rate and 60 "
+                     "needs every machine to hold 60 (below it the game runs in slow motion)");
 
 namespace {
 
@@ -92,7 +93,7 @@ crackdown::FrameStep ConsolePacedStep(int rate, double interval) {
 }
 
 int NetworkFrameRate() {
-  return REXCVAR_GET(crackdown_network_frame_rate) == 30 ? 30 : 60;
+  return REXCVAR_GET(crackdown_network_frame_rate) == 60 ? 60 : 30;
 }
 
 // The milliseconds of logical frame `tick` at the network rate (17, 17, 16 ... at 60), identical on every peer.
