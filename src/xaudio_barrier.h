@@ -28,9 +28,13 @@ class XAudioBarrier {
 
   bool RoundOpen(uint64_t round) const { return (state_.load(std::memory_order_acquire) >> 8) == round; }
 
+  // Bumped after every release, for waiters that sleep on it (a futex) instead of spinning.
+  std::atomic<uint32_t>& release_epoch() { return release_epoch_; }
+
  private:
   static constexpr uint64_t kArrivalMask = 0xFF;
   std::atomic<uint64_t> state_{0};
+  std::atomic<uint32_t> release_epoch_{0};
 };
 
 }  // namespace crackdown

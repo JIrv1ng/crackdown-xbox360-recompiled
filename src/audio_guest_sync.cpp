@@ -10,6 +10,12 @@
 #if defined(_M_X64) || defined(__x86_64__)
 #include <immintrin.h>
 #endif
+#if defined(__linux__)
+#include <ctime>
+#include <linux/futex.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
 
 #include <rex/hook.h>
 #include <rex/ppc.h>
@@ -28,6 +34,9 @@ constexpr uint32_t kEngineProcessorSlotsOffset = 308;
 constexpr uint32_t kEngineProcessorSlots = 6;
 constexpr uint32_t kPcrProcessorNumberOffset = 268;
 constexpr uint32_t kSpinsBeforeYield = 4096;
+// Linux: spin this long for a partner that is about to arrive, then sleep on the release epoch. Spinning for the whole
+// wait kept two workers busy, about a core of the Steam Deck's four, taken from the render and GPU threads.
+constexpr uint32_t kSpinsBeforeSleep = 2048;
 
 // Guest KEVENT: type byte at +0, SignalState at +4; the runtime marks the ones it shadows with "REX\0" at +8.
 constexpr uint32_t kShadowedObjectSignature = 0x52455800;
@@ -79,7 +88,35 @@ uint64_t ExpectedProcessors(uint8_t* base, uint32_t engine) {
   return expected;
 }
 
-void WaitForRelease(const crackdown::XAudioBarrier& barrier, uint64_t round) {
+#if defined(__linux__)
+void WakeWaiters(crackdown::XAudioBarrier& barrier) {
+  barrier.release_epoch().fetch_add(1, std::memory_order_release);
+  syscall(SYS_futex, reinterpret_cast<uint32_t*>(&barrier.release_epoch()), FUTEX_WAKE_PRIVATE, INT32_MAX, nullptr,
+          nullptr, 0);
+}
+
+void WaitForRelease(crackdown::XAudioBarrier& barrier, uint64_t round) {
+  for (uint32_t spins = 0; spins < kSpinsBeforeSleep; ++spins) {
+    if (!barrier.RoundOpen(round)) {
+      return;
+    }
+    SpinPause();
+  }
+  // The epoch is read before the round is checked, so a release in between changes it and the futex returns at once.
+  const timespec timeout{0, 2'000'000};  // wake now and then to see a title shutdown
+  for (;;) {
+    const uint32_t epoch = barrier.release_epoch().load(std::memory_order_acquire);
+    if (!barrier.RoundOpen(round) || crackdown_audio_barrier_escape()) {
+      return;
+    }
+    syscall(SYS_futex, reinterpret_cast<uint32_t*>(&barrier.release_epoch()), FUTEX_WAIT_PRIVATE, epoch, &timeout,
+            nullptr, 0);
+  }
+}
+#else
+void WakeWaiters(crackdown::XAudioBarrier&) {}
+
+void WaitForRelease(crackdown::XAudioBarrier& barrier, uint64_t round) {
   uint64_t spins = 0;
   while (barrier.RoundOpen(round)) {
     if (++spins % kSpinsBeforeYield == 0) {
@@ -92,6 +129,7 @@ void WaitForRelease(const crackdown::XAudioBarrier& barrier, uint64_t round) {
     }
   }
 }
+#endif
 
 }  // namespace
 
@@ -110,7 +148,9 @@ void crackdown::hooks::AudioBarrier(PPCContext& ctx, uint8_t* base, GuestFunctio
     return;
   }
   const crackdown::XAudioBarrier::Arrival arrival = barrier->Arrive(processor, ExpectedProcessors(base, engine));
-  if (!arrival.released_round) {
+  if (arrival.released_round) {
+    WakeWaiters(*barrier);
+  } else {
     WaitForRelease(*barrier, arrival.round);
   }
 }
