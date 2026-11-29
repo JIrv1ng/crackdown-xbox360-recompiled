@@ -7,12 +7,14 @@
 #   tools/build-patched-rexruntime.sh SDK_DIR [WORK_DIR]    build and install (network needed the first time)
 #   tools/build-patched-rexruntime.sh --check SDK_DIR [--config CONFIG] [--staged DIR]   verify only
 #   tools/build-patched-rexruntime.sh --list                print the patches applied here, in order, and the fingerprint
+#   tools/build-patched-rexruntime.sh --codegen DEST_DIR [WORK_DIR]   build the codegen tool (rexglue) from the patches
 #   tools/build-patched-rexruntime.sh --stress SDK_DIR BUILD_DIR   run the allocator stress test (see below)
 #   tools/build-patched-rexruntime.sh --loader-test SDK_DIR BUILD_DIR   run the RenderDoc detection test (see below)
 #
 # --check verifies the patched libraries in SDK_DIR and, with --staged, that DIR holds the SDK's runtime and GPU plugin
 # of CONFIG (Debug, RelWithDebInfo or Release; default Release). The Debug libraries stay stock, so for Debug only the
-# staged copies are checked. WORK_DIR holds the fetched source and its build (default: out/rexglue-sdk-src in this
+# staged copies are checked. --codegen builds the rexglue codegen tool and its librexruntime.so from the same patched
+# source into DEST_DIR (tools/codegen.sh runs it when a patch changes src/codegen). WORK_DIR holds the fetched source and its build (default: out/rexglue-sdk-src in this
 # repository). Needs git, clang-20, clang++-20, cmake 3.25+, ninja, binutils and the packages installed by
 # tools/setup-linux-build-env.sh. --stress and --loader-test run crackdown_physical_heap_stress and
 # crackdown_renderdoc_detect_tests
@@ -28,7 +30,10 @@ LIBS=(lib/librexruntime.so lib/librexruntimerd.so lib/librexgpu-xenos.so lib/lib
 # How the patched files are built; part of the fingerprint, so changing them invalidates the installed files.
 CC=clang-20
 CXX=clang++-20
-BUILD_FLAGS=-march=x86-64-v2
+# REXGLUE_BUILD_FLAGS / REXGLUE_LINK_FLAGS override them for a tuned build, for example a Steam Deck one:
+#   REXGLUE_BUILD_FLAGS="-march=x86-64-v3 -flto=thin" REXGLUE_LINK_FLAGS="-fuse-ld=lld -flto=thin"
+BUILD_FLAGS="${REXGLUE_BUILD_FLAGS:--march=x86-64-v2}"
+BUILD_LINK_FLAGS="${REXGLUE_LINK_FLAGS:-}"
 LINK_RPATH='$ORIGIN:$ORIGIN/../lib'
 BUILD_TARGETS=(rexruntime rexgpu-xenos)
 BUILD_CONFIGS=(RelWithDebInfo Release)
@@ -89,6 +94,7 @@ inputs_sha() {  # everything the installed files are built from
     echo "platform=$PATCH_PLATFORM"
     echo "compiler=$(compiler)"
     echo "build_flags=$BUILD_FLAGS"
+    [ -z "$BUILD_LINK_FLAGS" ] || echo "link_flags=$BUILD_LINK_FLAGS"
     echo "link_rpath=$LINK_RPATH"
     echo "stock_files=$(grep -E '^SHA256_lib/librex' "$PATCH_DIR/baseline.env" | tr -d '\r' | LC_ALL=C sort | text_sha)"
     echo "build_targets=$(join_by , "${BUILD_TARGETS[@]}")"
@@ -257,41 +263,80 @@ if [ "${1:-}" = --stress ]; then
   exit 0
 fi
 
+require_build_tools() {
+  local tool
+  for tool in git "$CC" "$CXX" cmake ninja sha256sum readelf nm; do
+    command -v "$tool" >/dev/null || fail "$tool not found"
+  done
+}
+
+prepare_source() {  # fetch the pinned ReXGlue source into $SRC if needed and apply this platform's patches
+  if [ ! -d "$SRC/.git" ]; then
+    echo "== Fetching ReXGlue $SDK_TAG from $SDK_REPO (network) into $SRC"
+    mkdir -p "$(dirname "$SRC")"
+    git clone --branch "$SDK_TAG" --depth 1 --recurse-submodules --shallow-submodules --jobs 8 "$SDK_REPO" "$SRC"
+  fi
+  local commit name
+  commit="$(git -C "$SRC" rev-parse HEAD)"
+  [ "$commit" = "$SDK_COMMIT" ] || fail "$SRC is at $commit; expected $SDK_TAG $SDK_COMMIT (delete the folder to fetch it again)"
+
+  echo "== Patch ($(patch_names))"
+  # Another branch may have left other patches in the tree, in any tracked file.
+  git -C "$SRC" checkout -- .
+  git -C "$SRC" clean -fdq -- src include tests cmake
+  for name in "${PATCHES[@]}"; do
+    git -C "$SRC" apply --check "$PATCH_DIR/$name" || fail "$name no longer applies to ReXGlue $SDK_TAG"
+    git -C "$SRC" apply "$PATCH_DIR/$name"
+  done
+}
+
+configure_source() {  # the runtime and the codegen builds share one configuration, so neither invalidates the other
+  # -ffile-prefix-map keeps the build folder out of the libraries' log strings; the RUNPATH is the stock libraries'
+  # instead of the build folder and the empty entries CMake would add.
+  local flags="$BUILD_FLAGS -ffile-prefix-map=$SRC=."
+  (
+    cd "$SRC"
+    cmake --preset linux-amd64 "-DCMAKE_C_COMPILER=$CC" "-DCMAKE_CXX_COMPILER=$CXX" \
+      "-DCMAKE_C_FLAGS=$flags" "-DCMAKE_CXX_FLAGS=$flags" -DCMAKE_SKIP_RPATH=ON \
+      "-DCMAKE_SHARED_LINKER_FLAGS=-Wl,-rpath,'$LINK_RPATH' $BUILD_LINK_FLAGS" \
+      "-DCMAKE_EXE_LINKER_FLAGS=$BUILD_LINK_FLAGS" >/dev/null
+  )
+}
+
+if [ "${1:-}" = --codegen ]; then
+  DEST="${2:-}"
+  [ -n "$DEST" ] || fail "usage: $0 --codegen DEST_DIR [WORK_DIR]"
+  SRC="${3:-$ROOT/out/rexglue-sdk-src}"
+  require_build_tools
+  prepare_source
+  configure_source
+  echo "== Build rexglue (Release)"
+  (cd "$SRC" && cmake --build out/build/linux-amd64 --config Release --target rexglue --parallel)
+  mkdir -p "$DEST"
+  # rexglue loads librexruntime.so, so the matching build goes next to it. The tool goes last: it marks the install.
+  for name in librexruntime.so rexglue; do
+    built="$SRC/out/linux-amd64/Release/$name"
+    [ -f "$built" ] || fail "ReXGlue build output is missing: $built"
+    cp "$built" "$DEST/$name.tmp"
+    [ "$(sha "$DEST/$name.tmp")" = "$(sha "$built")" ] || fail "the copy of $name does not match its build output"
+    mv -f "$DEST/$name.tmp" "$DEST/$name"
+  done
+  chmod +x "$DEST/rexglue"
+  echo "Patched ReXGlue codegen installed: $DEST/rexglue"
+  exit 0
+fi
+
 SDK="${1:-}"
 [ -n "$SDK" ] && [ -d "$SDK/lib/cmake/rexglue" ] ||
   fail "usage: $0 SDK_DIR [WORK_DIR] (SDK_DIR is the extracted linux-amd64 SDK)"
 SRC="${2:-$ROOT/out/rexglue-sdk-src}"
-
-for tool in git "$CC" "$CXX" cmake ninja sha256sum readelf nm; do
-  command -v "$tool" >/dev/null || fail "$tool not found"
-done
-
-if [ ! -d "$SRC/.git" ]; then
-  echo "== Fetching ReXGlue $SDK_TAG from $SDK_REPO (network) into $SRC"
-  mkdir -p "$(dirname "$SRC")"
-  git clone --branch "$SDK_TAG" --depth 1 --recurse-submodules --shallow-submodules --jobs 8 "$SDK_REPO" "$SRC"
-fi
-COMMIT="$(git -C "$SRC" rev-parse HEAD)"
-[ "$COMMIT" = "$SDK_COMMIT" ] || fail "$SRC is at $COMMIT; expected $SDK_TAG $SDK_COMMIT (delete the folder to fetch it again)"
-
-echo "== Patch ($(patch_names))"
-# Another branch may have left other patches in the tree, in any tracked file.
-git -C "$SRC" checkout -- .
-git -C "$SRC" clean -fdq -- src include tests cmake
-for name in "${PATCHES[@]}"; do
-  git -C "$SRC" apply --check "$PATCH_DIR/$name" || fail "$name no longer applies to ReXGlue $SDK_TAG"
-  git -C "$SRC" apply "$PATCH_DIR/$name"
-done
+require_build_tools
+prepare_source
 
 echo "== Build ${BUILD_TARGETS[*]} (${BUILD_CONFIGS[*]})"
-# -ffile-prefix-map keeps the build folder out of the libraries' log strings; the RUNPATH is the stock libraries'
-# instead of the build folder and the empty entries CMake would add.
-FLAGS="$BUILD_FLAGS -ffile-prefix-map=$SRC=."
+configure_source
 (
   cd "$SRC"
-  cmake --preset linux-amd64 "-DCMAKE_C_COMPILER=$CC" "-DCMAKE_CXX_COMPILER=$CXX" \
-    "-DCMAKE_C_FLAGS=$FLAGS" "-DCMAKE_CXX_FLAGS=$FLAGS" -DCMAKE_SKIP_RPATH=ON \
-    "-DCMAKE_SHARED_LINKER_FLAGS=-Wl,-rpath,'$LINK_RPATH'" >/dev/null
   for config in "${BUILD_CONFIGS[@]}"; do
     cmake --build out/build/linux-amd64 --config "$config" --target "${BUILD_TARGETS[@]}" --parallel
   done
@@ -303,7 +348,7 @@ for lib in "${LIBS[@]}"; do
   # The RelWithDebInfo debug info names the source folder; only the Release files are packaged.
   if [ "$(lib_config "$lib")" = Release ]; then
     for path in "$SRC" "$SDK" "$ROOT"; do
-      ! grep -qaF "$path" "$BUILT" || fail "$(basename "$lib") embeds a local folder ($path)"
+      ! grep -qaF "$path/" "$BUILT" || fail "$(basename "$lib") embeds a local folder ($path)"
     done
   fi
   DYNAMIC="$(readelf -d "$BUILT" 2>/dev/null)"
