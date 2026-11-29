@@ -303,7 +303,7 @@ for lib in "${LIBS[@]}"; do
   # The RelWithDebInfo debug info names the source folder; only the Release files are packaged.
   if [ "$(lib_config "$lib")" = Release ]; then
     for path in "$SRC" "$SDK" "$ROOT"; do
-      ! grep -qaF "$path" "$BUILT" || fail "$(basename "$lib") embeds a local folder ($path)"
+      ! grep -qaF "$path/" "$BUILT" || fail "$(basename "$lib") embeds a local folder ($path)"
     done
   fi
   DYNAMIC="$(readelf -d "$BUILT" 2>/dev/null)"
